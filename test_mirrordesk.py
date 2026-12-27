@@ -1,0 +1,921 @@
+"""Offline regression tests. No phone, ADB server or user profile required."""
+import unittest
+from unittest.mock import Mock, patch
+from pathlib import Path
+import tempfile
+import tkinter as tk
+
+import app
+import sidebar
+import projection_keys
+import web_view
+import device_watch
+from desktop import PRESETS
+import queue
+import os
+from app import MirrorDesk, Device, RecordingSettings
+
+
+class Connections(unittest.TestCase):
+    def test_media_state_prefers_session_handling_media_keys(self):
+        states = """Media button session is app/b (userId=0)
+        Sessions Stack - have 2 sessions:
+          first app/a (userId=0)
+            active=true
+            state=PLAYING(3)
+          second app/b (userId=0)
+            active=true
+            state=PAUSED(2)"""
+        self.assertIs(app.media_playing(states), False)
+        self.assertIs(app.media_playing(states.replace("app/b", "app/a", 1)), True)
+        self.assertIs(app.media_playing("active=false\nstate=3\nactive=true\nstate=2"), False)
+        self.assertIs(app.media_playing("active=true\nstate=3"), True)
+        self.assertIsNone(app.media_playing("state=null"))
+        self.assertIsNone(app.media_playing("Permission denied"))
+
+    def test_status_query_selects_device_before_reading(self):
+        stream = Mock()
+        stream.recv.side_effect = [b"OK", b"AY", b"OKAY", b"state=", b"3", b""]
+        with patch.object(device_watch.socket, "create_connection") as connect:
+            connect.return_value.__enter__.return_value = stream
+            self.assertEqual(device_watch.read_status("abc", "status"), "state=3")
+        self.assertEqual([call.args[0] for call in stream.sendall.call_args_list],
+                         [b"0012host:transport:abc", b"000cshell:status"])
+
+    def test_tracker_accepts_fragmented_messages_without_polling(self):
+        messages = queue.Queue()
+        watcher = device_watch.DeviceWatch(messages)
+        stream = Mock()
+        stream.recv.side_effect = [b"O", b"KAY", b"00", b"00", b"0000", b"0003", b"a", b"bc", b""]
+        with patch.object(device_watch.socket, "create_connection") as connect, \
+                patch.object(watcher.stopped, "wait", side_effect=lambda *_: watcher.stopped.set()):
+            connect.return_value.__enter__.return_value = stream
+            watcher.run()
+        stream.sendall.assert_called_once_with(b"0012host:track-devices")
+        self.assertEqual(messages.qsize(), 2)
+        self.assertFalse(watcher.connected.is_set())
+
+    def test_f4_single_double_and_slow_presses(self):
+        keys = projection_keys.Presses()
+        process = object()
+        self.assertIsNone(keys.feed(0, process))
+        self.assertIsNone(keys.feed(.25, None))
+        self.assertEqual(keys.feed(.29, process), (process, True))
+        self.assertIsNone(keys.feed(.50, None))
+        self.assertIsNone(keys.feed(1, process))
+        self.assertEqual(keys.feed(1.36, process), (process, False))
+        self.assertEqual(keys.feed(1.70, None), (process, False))
+        self.assertIsNone(keys.feed(1.80, None))
+
+    def test_f4_different_devices_do_not_make_a_double(self):
+        keys = projection_keys.Presses()
+        p, q = object(), object()
+        keys.feed(0, p)
+        self.assertEqual(keys.feed(.12, q), (p, False))
+        self.assertEqual(keys.feed(.55, None), (q, False))
+
+    def test_adb_output(self):
+        devices = MirrorDesk.parse_adb_devices(
+            "List of devices attached\n"
+            "USB123 unauthorized transport_id:1\n"
+            "192.168.1.20:38176 device model:Pixel_8\n"
+            "adb-device._adb-tls-connect._tcp offline\n")
+        self.assertEqual([d.transport for d in devices], ["USB", "Wi-Fi", "Wi-Fi"])
+        self.assertEqual(devices[1].model, "Pixel 8")
+
+    def test_custom_ports_and_invalid_ips(self):
+        parse = MirrorDesk.parse_adb_address
+        self.assertEqual(parse("10.1.0.3:38275"), ("10.1.0.3", 38275, "10.1.0.3:38275"))
+        self.assertEqual(parse("[fd00::42]:39125")[2], "[fd00::42]:39125")
+        for bad in ("", "10.1.2.999", "x:65536", "invalid port", "x:0", "[::1]garbage"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse(bad)
+
+    def test_wifi_only_uses_phone_addresses(self):
+        text = ("default via 192.168.1.1 dev wlan0\n"
+                "192.168.1.0/24 dev wlan0 proto kernel scope link src 192.168.1.33\n"
+                "5: wlan0 inet 192.168.1.33/24 brd 192.168.1.255\n"
+                "6: rmnet0 inet 10.0.8.3/24\n7: ap0 inet 192.168.43.1/24")
+        self.assertEqual(MirrorDesk.wifi_addresses(text), ["192.168.1.33"])
+        self.assertFalse(MirrorDesk.wifi_addresses("default via 192.168.1.1 dev wlan0"))
+
+    def test_connect_waits_for_authorization(self):
+        client = Mock(connection_sources={})
+        with patch.object(app.CommandRunner, "run", side_effect=[
+                (0, "phone offline"), (0, "phone device")]), patch.object(app.time, "sleep"):
+            client.parse_adb_devices = MirrorDesk.parse_adb_devices
+            self.assertEqual(MirrorDesk.wait_for_adb_device(client, "phone").state, "device")
+
+    def test_mdns_keeps_device_port_pairs(self):
+        data = ("A _adb-tls-connect._tcp. 192.168.0.2:38123\n"
+                "B _adb-tls-connect._tcp 192.168.0.3:40001\n"
+                "C _adb-tls-pairing._tcp 192.168.0.4:40002")
+        with patch.object(app.CommandRunner, "run", return_value=(0, data)):
+            self.assertEqual(MirrorDesk.discover_mdns_addresses(Mock(parse_adb_address=MirrorDesk.parse_adb_address)),
+                             {"192.168.0.2:38123", "192.168.0.3:40001"})
+
+    def test_connection_test_uses_requested_port(self):
+        client = Mock(parse_adb_address=MirrorDesk.parse_adb_address)
+        client.connect_adb_endpoint.return_value = (False, None, "", False, "failed")
+        MirrorDesk._run_wireless_test(client, "10.1.1.1:42345", Mock())
+        client.connect_adb_endpoint.assert_called_once_with("10.1.1.1:42345")
+
+    def test_broken_recording(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "test.mp4"
+            f.write_bytes(b"\0\0\0\x10ftypisommdat")
+            self.assertFalse(MirrorDesk.check_recording_container(f)[0])
+
+
+class DesktopTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with patch.object(MirrorDesk, "load_config", return_value={}), patch.object(MirrorDesk, "refresh_devices"):
+            cls.ui = MirrorDesk()
+        cls.ui.usb_watch.set(False)
+        cls.ui.query_media = Mock()
+        cls.ui.save_config = Mock()
+        cls.errors = []
+        cls.ui.report_callback_exception = lambda *args: cls.errors.append(args[1])
+        cls.ui.update()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.ui.on_close()
+        if cls.errors:
+            raise AssertionError(cls.errors)
+
+    def setUp(self):
+        self.phone = Device("abc", "device", "Phone")
+        self.wifi = Device("10.0.0.2:37001", "device", "Phone", "Wi-Fi", "Wi-Fi")
+        self.ui.show_devices([], 0)
+        self.ui.audio_enabled.clear()
+        self.ui.fullscreen_enabled.clear()
+        self.ui.panel_off.clear()
+        self.ui.panel_requests.clear()
+
+    def test_unauthorized_and_disconnect(self):
+        w = self.ui
+        for devices in ([Device("abc", "unauthorized")], [self.phone], []):
+            w.show_devices(devices, 0)
+            w.update()
+            self.assertEqual(w.main_action.instate(["disabled"]), devices != [self.phone])
+        self.assertEqual(w.device_title.cget("text"), "连接安卓手机")
+
+    @patch.object(app.mirror_window, "find_window", return_value=123)
+    def test_audio_defaults_off_and_switch_controls_scrcpy(self, _window):
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        switch = w.projection_switches[0]
+        self.assertFalse(w.audio.get())
+        self.assertIn("--no-audio", w.build_command(self.phone))
+        self.assertTrue(switch.cget("text").endswith("关"))
+        video, audio = Mock(), Mock()
+        video.poll.return_value = audio.poll.return_value = None
+        with patch.object(w, "launch_scrcpy", side_effect=[video, audio]) as launch:
+            w.start_mirror()
+            self.assertEqual(launch.call_count, 1)
+            switch.invoke()
+            self.assertTrue(w.audio.get())
+            args = launch.call_args.args[0]
+            for opt in ("--audio-source=output", "--no-video", "--no-control", "--require-audio"):
+                self.assertIn(opt, args)
+            self.assertNotIn("--no-audio", args)
+            self.assertTrue(switch.cget("text").endswith("开"))
+            switch.invoke()
+            audio.terminate.assert_called_once()
+            video.terminate.assert_not_called()
+            w.audio_exited("abc", audio, 1)
+            self.assertEqual(launch.call_count, 2)
+        w.processes.clear()
+
+    @patch.object(app.mirror_window, "find_window", return_value=123)
+    def test_audio_before_start_and_failure_recovery(self, _window):
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        w.projection_switches[0].invoke()
+        video, opus, aac = Mock(), Mock(), Mock()
+        for p in (video, opus, aac):
+            p.poll.return_value = None
+        opus.args = ["--audio-codec=opus"]
+        aac.args = ["--audio-codec=aac"]
+        with patch.object(w, "launch_scrcpy", side_effect=[video, opus, aac]) as launch:
+            w.start_mirror()
+            self.assertIs(w.audio_processes["abc"], opus)
+            w.audio_exited("abc", opus, 1)
+            self.assertIn("--audio-codec=aac", launch.call_args.args[0])
+            w.audio_exited("abc", aac, 1)
+            self.assertFalse(w.audio.get())
+            self.assertFalse(w.audio_processes)
+            self.assertIs(w.processes["abc"], video)
+        w.processes.clear()
+
+    @unittest.skipUnless(app.os.name == "nt", "Windows SDL window detection")
+    def test_cancel_audio_while_video_is_starting(self):
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        w.projection_switches[0].invoke()
+        video = Mock()
+        video.poll.return_value = None
+        with patch.object(w, "launch_scrcpy", return_value=video) as launch, \
+             patch.object(app.mirror_window, "find_window", return_value=None), \
+             patch.object(w, "after") as schedule:
+            w.start_mirror()
+            self.assertEqual(launch.call_count, 1)
+            pending = schedule.call_args.args[1]
+            w.projection_switches[0].invoke()
+            pending()
+            self.assertEqual(launch.call_count, 1)
+        w.processes.clear()
+
+    def test_live_fullscreen_is_scoped_to_current_mirror(self):
+        w = self.ui
+        w.show_devices([self.phone, self.wifi], 0)
+        video = Mock()
+        video.poll.return_value = None
+        w.processes["abc"] = video
+        with patch.object(app.mirror_window, "set_fullscreen", return_value=True) as toggle, \
+             patch.object(app.mirror_window, "find_window", return_value=123), \
+             patch.object(app.mirror_window, "fullscreen_state", side_effect=[True, False]):
+            w.projection_switches[2].invoke()
+            toggle.assert_called_once_with(video, True)
+            self.assertIn("--fullscreen", w.build_command(self.phone))
+            w.projection_switches[2].invoke()
+            toggle.assert_called_with(video, False)
+            self.assertFalse(w.fullscreen.get())
+        w.processes.clear()
+
+    def test_panel_before_start(self):
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        w.projection_switches[1].invoke()
+        self.assertIn("--turn-screen-off", w.build_command(self.phone))
+        rec = RecordingSettings("test.mp4", "mp4", 30, False)
+        self.assertNotIn("--turn-screen-off", w.build_command(self.phone, rec))
+
+    def test_panel_switch_and_toolbox_never_sleep_during_mirroring(self):
+        w = self.ui
+        w.show_devices([self.phone, self.wifi], 0)
+        video = Mock()
+        video.poll.return_value = None
+        with patch.dict(w.processes, {"abc": video}), \
+             patch.object(app.mirror_window, "set_screen_off", return_value=True) as send, \
+             patch.object(w, "run_device_command") as adb:
+            w.projection_switches[1].invoke()
+            send.assert_called_once_with(video, True)
+            w.set_device_screen(True)
+            send.assert_called_with(video, False)
+            w.panel_confirmed("abc", video, True)
+            self.assertFalse(w.screen_off.get())
+            w.panel_confirmed("abc", video, False)
+            self.assertNotIn("abc", w.panel_requests)
+            w.panel_confirmed("abc", video, True)
+            self.assertTrue(w.screen_off.get())
+            w.tree.selection_set(self.wifi.serial)
+            w.update_selection()
+            self.assertFalse(w.screen_off.get())
+            w.tree.selection_set("abc")
+            w.update_selection()
+            self.assertTrue(w.screen_off.get())
+            adb.assert_not_called()
+
+    def test_panel_ignores_previous_session(self):
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        with patch.dict(w.processes, {"abc": Mock()}):
+            w.panel_confirmed("abc", Mock(), True)
+            self.assertFalse(w.screen_off.get())
+
+    def test_switch_edges_have_partial_coverage(self):
+        for icon in self.ui.projection_switches[0].icons:
+            colors = {icon.get(x, y) for x in range(icon.width()) for y in range(icon.height())}
+            self.assertGreater(len(colors), 12)
+
+    def test_screenshot_prefills_name_before_capture(self):
+        w = self.ui
+        with patch.object(app.filedialog, "asksaveasfilename", return_value="") as save:
+            for model, prefix in [("Pixel 8", "Pixel_8"), ("手机/测试:1", "手机_测试_1"), ("", "Android")]:
+                self.phone.model = model
+                w.show_devices([self.phone], 0)
+                w.capture_action.invoke()
+                self.assertRegex(save.call_args.kwargs["initialfile"], "^" + prefix + r"_\d{8}_\d{6}\.png$")
+                self.assertFalse(w.screenshot_jobs)
+
+    def test_refresh_keeps_selection(self):
+        w = self.ui
+        w.show_devices([self.phone, self.wifi], 0)
+        w.tree.selection_set(self.wifi.serial)
+        w.show_devices([self.phone, self.wifi], 0)
+        self.assertEqual(w.selected_device_silent(), self.wifi)
+        w.show_devices([self.wifi], 0)
+        self.assertEqual(w.selected_device_silent(), self.wifi)
+
+    def test_recording_does_not_enable_input(self):
+        w = self.ui
+        w.audio.set(False)
+        cmd = w.build_command(self.phone, RecordingSettings("a.mp4", "mp4", 30, True))
+        self.assertIn("--no-control", cmd)
+        self.assertNotIn("--no-audio", cmd)
+        self.assertFalse(any(x.startswith(("--keyboard=", "--mouse=")) for x in cmd))
+        self.assertIn("--no-audio", w.build_command(self.phone))
+
+    def test_session_buttons_per_device(self):
+        w = self.ui
+        w.show_devices([self.phone, self.wifi], 0)
+        fake = Mock()
+        fake.poll.return_value = None
+        with patch.object(w, "launch_scrcpy", return_value=fake), patch.object(w, "remember_connection"):
+            w.start_mirror()
+            self.assertEqual(w.main_action.cget("text"), "停止投屏")
+            w.tree.selection_set(self.wifi.serial)
+            w.update()
+            self.assertEqual(w.main_action.cget("text"), "开始投屏")
+            self.assertNotIn(self.wifi.serial, w.processes)
+        w.processes.clear()
+
+    def test_dialog_lifecycle(self):
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        for show in (w.open_utilities_panel, w.open_settings, w.open_wireless, w.open_pairing,
+                     w.open_shortcut_settings, w.connect_wireless, w.test_wireless_connection,
+                     lambda: w.open_recording_settings(self.phone)):
+            show()
+            w.update()
+            for dialog in w.winfo_children():
+                if isinstance(dialog, tk.Toplevel) and dialog != w.log_window:
+                    dialog.destroy()
+        w.set_action_busy("screenshot", True)
+        w.set_action_busy("screenshot", False)
+        self.assertTrue(w.capture_action.instate(["!disabled"]))
+
+    def test_settings_reuses_and_restores_window(self):
+        w = self.ui
+        w.open_settings()
+        w.update()
+        first = w.dialogs["设置"]
+        first.withdraw()
+        for _ in range(5):
+            w.open_settings()
+        w.update()
+        self.assertEqual(first.state(), "normal")
+        self.assertEqual([d for d in w.winfo_children() if isinstance(d, tk.Toplevel)
+                          and d.title() == "设置"], [first])
+        first.destroy()
+        self.assertNotIn("设置", w.dialogs)
+        w.open_settings()
+        self.assertIsNot(w.dialogs["设置"], first)
+        w.dialogs["设置"].destroy()
+
+    def test_keyboard_actions_follow_text(self):
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        w.open_keyboard()
+        try:
+            w.update()
+            self.assertTrue(w.keyboard_clear.instate(["disabled"]))
+            w.keyboard_editor.insert("1.0", "中文")
+            w.update()
+            self.assertTrue(w.keyboard_clear.instate(["!disabled"]))
+            w.keyboard_clear.invoke()
+            w.update()
+            self.assertEqual(w.keyboard_editor.get("1.0", "end-1c"), "")
+            self.assertTrue(w.keyboard_clear.instate(["disabled"]))
+            self.assertEqual(w.keyboard_clear.winfo_height(), w.keyboard_submit.winfo_height())
+        finally:
+            w.keyboard_window.destroy()
+
+    @unittest.skipUnless(os.name == "nt", "Windows input method")
+    def test_keyboard_composition_font_scales_and_restores(self):
+        import ctypes
+        mw = app.mirror_window
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        w.open_keyboard()
+        try:
+            editor = w.keyboard_editor
+            w.focus_force()
+            w.update()
+
+            def current_font():
+                hwnd = editor.winfo_id()
+                context = mw.imm.ImmGetContext(hwnd)
+                if not context:
+                    self.skipTest("No input context")
+                try:
+                    font = mw.LogFont()
+                    if not mw.imm.ImmGetCompositionFontW(context, ctypes.byref(font)):
+                        self.skipTest("No composition font available")
+                    return font.face, font.height
+                finally:
+                    mw.imm.ImmReleaseContext(hwnd, context)
+
+            initial = current_font()
+            editor.focus_force()
+            w.update()
+            self.assertEqual(current_font(), (app.FONT, -editor.winfo_pixels("12p")))
+            w.focus_force()
+            w.update()
+            self.assertEqual(current_font(), initial)
+        finally:
+            w.keyboard_window.destroy()
+
+    def test_phone_actions_follow_selection(self):
+        w = self.ui
+        with patch.object(w, "run_device_command") as run:
+            w.phone_action("通知栏")
+            run.assert_not_called()
+            w.show_devices([self.phone, self.wifi], 0)
+            w.phone_action("通知栏")
+            self.assertEqual(run.call_args.args, (self.phone, ["shell", "cmd", "statusbar", "expand-notifications"]))
+            complete = run.call_args.kwargs["callback"]
+            w.tree.selection_set(self.wifi.serial)
+            w.update_selection()
+            w.phone_action("暂停")
+            self.assertEqual(run.call_args.args, (self.wifi, ["shell", "cmd", "media_session", "dispatch", "pause"]))
+            run.call_args.kwargs["callback"](0, "Permission denied")
+            complete(0, "")
+            self.assertIn("未能执行“暂停”", w.status.cget("text"))
+
+    def test_low_latency_profile_preserves_balanced_default(self):
+        w = self.ui
+        original = w.preset.get()
+        self.assertTrue(original.startswith("均衡"))
+        try:
+            for preset, size, fps, rate in zip(PRESETS, ["1280", "1280", "1920"], ["30", "60", "60"], ["4M", "5M", "8M"]):
+                w.preset.set(preset)
+                command = w.build_command(self.phone)
+                self.assertEqual(command[command.index("--max-size")+1], size)
+                self.assertEqual(command[command.index("--max-fps")+1], fps)
+                self.assertEqual(command[command.index("--video-bit-rate")+1], rate)
+                self.assertNotIn("--video-buffer", command)
+        finally:
+            w.preset.set(original)
+
+    def test_phone_keys_use_video_and_fall_back_to_adb(self):
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        video = Mock()
+        video.poll.return_value = None
+        with patch.dict(w.processes, {self.phone.serial: video}), \
+                patch.object(app.mirror_window, "find_window", return_value=123) as find, \
+                patch.object(app.mirror_window, "_shortcut", return_value=True) as shortcut, \
+                patch.object(w, "run_device_command") as run:
+            for code, vk in ((3, 72), (4, 66), (187, 83), (24, 38), (25, 40)):
+                w.send_keyevent(code)
+                find.assert_called_with(video)
+                shortcut.assert_called_with(123, [0x12, vk])
+            run.assert_not_called()
+            find.return_value = None
+            w.send_keyevent(4)
+            self.assertEqual(run.call_args.args, (self.phone, ["shell", "input", "keyevent", "4"]))
+
+    def test_playback_immediate_feedback_and_correction(self):
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        w.set_media_icon(False)
+        with patch.object(w, "run_device_command") as run:
+            old = w.media_version
+            w.media_buttons[1].invoke()
+            self.assertIs(w.media_playing, True)
+            w.media_result(old, False)
+            self.assertIs(w.media_playing, True)
+            run.call_args.kwargs["callback"](0, "")
+            w.media_result(w.media_version, False)
+            self.assertIs(w.media_playing, True)
+            w.media_grace = 0
+            w.media_result(w.media_version, False)
+            self.assertIs(w.media_playing, False)
+            w.phone_action("播放")
+            self.assertIs(w.media_playing, True)
+            run.call_args.kwargs["callback"](1, "denied")
+            self.assertIs(w.media_playing, False)
+            w.phone_action("播放/暂停")
+            first = run.call_args.kwargs["callback"]
+            w.phone_action("播放/暂停")
+            self.assertIs(w.media_playing, False)
+            first(1, "")
+            self.assertIs(w.media_playing, False)
+
+    def test_media_buttons(self):
+        w = self.ui
+        previous, toggle, following = w.media_buttons
+        self.assertTrue(all(not b.cget("text") and b.cget("image") and b.instate(["disabled"])
+                            for b in w.media_buttons))
+        self.assertNotIn("通知栏", [b.cget("text") for b, _ in w.quick_buttons])
+        with patch.object(w, "run_device_command") as run:
+            w.show_devices([self.phone, self.wifi], 0)
+            previous.invoke()
+            self.assertEqual(run.call_args.args, (self.phone, ["shell", "cmd", "media_session", "dispatch", "previous"]))
+            w.tree.selection_set(self.wifi.serial)
+            w.update_selection()
+            toggle.invoke()
+            self.assertEqual(run.call_args.args, (self.wifi, ["shell", "cmd", "media_session", "dispatch", "play-pause"]))
+            following.invoke()
+            self.assertEqual(run.call_args.args, (self.wifi, ["shell", "cmd", "media_session", "dispatch", "next"]))
+            w.show_devices([], 0)
+            toggle.invoke()
+            self.assertEqual(run.call_count, 3)
+
+    def test_media_icon_uses_current_phone_and_rejects_late_results(self):
+        w = self.ui
+        w.show_devices([self.phone, self.wifi], 0)
+        toggle = w.media_buttons[1]
+        unknown = toggle.cget("image")
+        w.media_result(w.media_version, True)
+        pause = toggle.cget("image")
+        self.assertNotEqual(pause, unknown)
+        w.media_result(w.media_version, False)
+        play = toggle.cget("image")
+        self.assertNotIn(play, (pause, unknown))
+        old = w.media_version
+        w.tree.selection_set(self.wifi.serial)
+        w.update_selection()
+        w.media_result(old, True)
+        self.assertEqual(toggle.cget("image"), unknown)
+        w.media_result(w.media_version, True)
+        self.assertEqual(toggle.cget("image"), pause)
+        w.show_devices([], 0)
+        self.assertEqual(toggle.cget("image"), unknown)
+        self.assertIsNone(w.media_timer)
+
+    def test_send_requires_authorized_device_and_files(self):
+        w = self.ui
+        self.assertFalse(w.send_files(["not-a-file"]))
+        w.show_devices([self.phone], 0)
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertFalse(w.send_files([folder]))
+            paths = [str(Path(folder) / name) for name in ("测试 1.txt", "文件 2.png")]
+            for path in paths:
+                Path(path).touch()
+            with patch.object(app.threading, "Thread") as job, patch.object(w, "after") as after, \
+                    patch.object(app.CommandRunner, "run", return_value=(0, "")) as run:
+                self.assertTrue(w.send_files(paths))
+                self.assertFalse(w.send_files(paths))
+                job.call_args.kwargs["target"]()
+                calls = [c.args[0] for c in run.call_args_list]
+                self.assertEqual(len(calls), 4)
+                for path, push, verify in zip(paths, calls[::2], calls[1::2]):
+                    self.assertEqual(push[:-1], [w.adb, "-s", "abc", "push", path])
+                    self.assertRegex(push[-1], r"^/sdcard/Download/\.mirrordesk-[a-f0-9]{32}$")
+                    self.assertEqual(verify[:-1], [w.adb, "-s", "abc", "shell"])
+                    self.assertIn(push[-1], verify[-1])
+                    self.assertIn("stat -c %s", verify[-1])
+                    self.assertIn("/sdcard/Download/" + Path(path).name, verify[-1])
+                after.call_args.args[1]()
+                self.assertNotIn("file_transfer", w.busy)
+
+    def test_toolbox_tracks_selection_and_availability(self):
+        w = self.ui
+        w.open_utilities_panel()
+        try:
+            self.assertTrue(all(b.instate(["disabled"]) for b, _ in w.utility_buttons))
+            w.show_devices([self.phone, self.wifi], 0)
+            self.assertIn(self.phone.serial, w.utility_device.cget("text"))
+            w.tree.selection_set(self.wifi.serial)
+            w.update_selection()
+            self.assertIn(self.wifi.serial, w.utility_device.cget("text"))
+            names = {b.cget("text") for b, _ in w.utility_buttons}
+            self.assertIn("发送文件", names)
+            self.assertIn("通知栏", names)
+            self.assertFalse(names & {"主窗口全屏", "主窗口置顶"})
+            self.assertFalse(hasattr(w, "file_drop_hint"))
+            w.set_action_busy("file_transfer", True)
+            w.show_devices([], 0)
+            w.set_action_busy("file_transfer", False)
+            self.assertTrue(all(b.instate(["disabled"]) for b, _ in w.utility_buttons))
+        finally:
+            w.utilities_window.destroy()
+
+    def test_return_to_video_and_fullscreen_shortcut(self):
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        def layout():
+            w.update_idletasks()
+            return [(b.winfo_rooty(), b.winfo_height()) for b, _ in w.quick_buttons]
+        before = layout()
+        with patch.object(w, "fullscreen_changed") as toggle:
+            w.toggle_video_fullscreen()
+            toggle.assert_not_called()
+            process = Mock()
+            process.poll.return_value = None
+            with patch.dict(w.processes, {self.phone.serial: process}), \
+                    patch.object(app.mirror_window, "find_window", return_value=321), \
+                    patch.object(app.mirror_window, "bring_forward") as bring:
+                w.update_actions()
+                self.assertTrue(w.restore_action.winfo_manager())
+                self.assertEqual(layout(), before)
+                w.activate_device()
+                bring.assert_called_once_with(321)
+                w.toggle_video_fullscreen()
+                toggle.assert_called_once()
+            w.update_actions()
+            self.assertFalse(w.restore_action.winfo_manager())
+            self.assertEqual(layout(), before)
+            self.assertIsNone(w.sidebar.timer)
+
+    def test_file_browser_navigation_and_search(self):
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        self.assertEqual(w.phone_entries("z.jpg\nA B/\n图集/\na.png"), [
+            ("A B", True), ("图集", True), ("a.png", False), ("z.jpg", False)])
+        self.assertEqual(w.phone_entries("A B/\na.png\nZ.JPG", ".jpg"), [("Z.JPG", False)])
+        def children(parent):
+            for child in parent.winfo_children():
+                yield child
+                yield from children(child)
+        with patch.object(app.threading, "Thread") as job, patch.object(app.CommandRunner, "run") as run:
+            w.open_file_browser()
+            dialog = next(t for t in w.winfo_children() if isinstance(t, tk.Toplevel) and t != w.log_window)
+            try:
+                def finish(data):
+                    run.return_value = (0, data)
+                    job.call_args.kwargs["target"]()
+                    w.update()
+                finish("图集/\n文档.txt")
+                listing = next(x for x in children(dialog) if isinstance(x, app.ttk.Treeview))
+                listing.selection_set("0")
+                w.update()
+                next(x for x in children(dialog) if isinstance(x, app.ttk.Button)
+                     and x.cget("text") == "打开文件夹").invoke()
+                finish("图 1.png")
+                self.assertIn("/sdcard/Download/图集", run.call_args.args[0][-1])
+                self.assertEqual(listing.item("0", "values")[0], "图 1.png")
+            finally:
+                dialog.destroy()
+
+    def test_native_and_hid_keyboard(self):
+        w = self.ui
+        try:
+            self.assertIn("--prefer-text", w.build_command(self.phone))
+            w.prefer_text.set(False)
+            self.assertNotIn("--prefer-text", w.build_command(self.phone))
+            w.prefer_text.set(True)
+            w.control_mode.set("HID")
+            cmd = w.build_command(self.phone)
+            self.assertIn("--keyboard=uhid", cmd)
+            self.assertNotIn("--prefer-text", cmd)
+        finally:
+            w.control_mode.set("系统 API（默认）")
+
+    def test_failed_remote_verification_does_not_report_success(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/"where's 我的 file.txt"
+            path.write_bytes(b"contents")
+            runner = Mock()
+            runner.run.side_effect = [(0, "ok"), (1, ""), (0, "")]
+            code, _ = self.ui.push_file(runner, "abc", path)
+            self.assertNotEqual(code, 0)
+            push, verify, remove = [c.args[0] for c in runner.run.call_args_list]
+            self.assertIn(app.shlex.quote("/sdcard/Download/" + path.name), verify[-1])
+            self.assertEqual(remove[-3:], ["rm", "-f", push[-1]])
+
+    @unittest.skipUnless(os.name == "nt", "Windows positions")
+    def test_keyboard_remembers_move_and_ignores_minimize(self):
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        try:
+            w.open_keyboard()
+            w.update()
+            w.keyboard_window.geometry("+160+220")
+            w.update()
+            w.remember_keyboard()
+            expected = w.config_data["keyboard_position"]
+            w.keyboard_window.iconify()
+            w.update()
+            w.remember_keyboard()
+            w.keyboard_window.destroy()
+            w.open_keyboard()
+            w.update()
+            handle = app.mirror_window.user.GetAncestor(w.keyboard_window.winfo_id(), 2)
+            self.assertEqual(app.mirror_window.normal_position(handle), expected)
+        finally:
+            w.keyboard_window.destroy()
+            w.config_data.pop("keyboard_position", None)
+
+    @unittest.skipUnless(os.name == "nt", "Windows positions")
+    def test_remember_video_only_normal_window_per_device(self):
+        w = self.ui
+        p = Mock(pid=11)
+        p.poll.return_value = None
+        w.processes["abc"] = p
+        remembered = w.config_data["video_positions"]
+        remembered["abc"] = [50, 60]
+        try:
+            with patch.object(app.mirror_window, "find_window", return_value=234), \
+                 patch.object(app.mirror_window, "normal_position", side_effect=[[120, 40], [100, 80], None]), \
+                 patch.object(app.mirror_window, "restore_position", return_value=True) as restore:
+                for _ in range(3):
+                    w.remember_video("abc", p)
+                restore.assert_called_once_with(234, [50, 60])
+                self.assertEqual(remembered["abc"], [100, 80])
+        finally:
+            remembered.clear()
+            w.processes.clear()
+
+    def test_keyboard_is_independent(self):
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        w.open_keyboard()
+        try:
+            w.update()
+            self.assertFalse(w.keyboard_window.transient())
+            self.assertAlmostEqual(float(w.keyboard_window.attributes("-alpha")), .85)
+            w.iconify()
+            w.update()
+            self.assertTrue(w.keyboard_window.winfo_ismapped())
+            self.assertEqual(w.keyboard_window.state(), "normal")
+        finally:
+            w.deiconify()
+            w.keyboard_window.destroy()
+
+    def test_f4_settings_and_session_scope(self):
+        w = self.ui
+        keys = w.projection_keys
+        self.assertTrue(w.f4_enabled.get())
+        process = Mock()
+        process.poll.return_value = None
+        with patch.object(app.mirror_window, "find_window", return_value=123) as find, \
+             patch.object(app.mirror_window, "minimize") as minimize, \
+             patch.object(app.mirror_window, "bring_forward") as bring, \
+             patch.object(app.mirror_window, "user", create=True) as user:
+            keys.apply(process, False)
+            find.assert_not_called()
+            keys.targets = (process,)
+            try:
+                user.IsIconic.return_value = False
+                keys.apply(process, False)
+                minimize.assert_called_once_with(123)
+                user.IsIconic.return_value = True
+                keys.apply(process, False)
+                bring.assert_called_once_with(123)
+                w.f4_enabled.set(False)
+                keys.configure()
+                self.assertFalse(w.config_data["f4_enabled"])
+                keys.apply(process, False)
+                bring.assert_called_once()
+                with patch.object(keys, "enter") as enter, patch.object(app.mirror_window, "fullscreen_state", return_value=False):
+                    keys.apply(process, True)
+                    enter.assert_called_once_with(process)
+            finally:
+                keys.pending = None
+                keys.targets = ()
+                w.f4_enabled.set(True)
+                keys.configure()
+
+    def test_offline_page_keeps_video_inside_html(self):
+        w = self.ui
+        with patch.object(app.mirror_window, "EmbeddedVideo") as embedded, \
+             patch.object(app.mirror_window, "window_bounds", return_value=((0,0,360,720),(0,0,1920,1200))):
+            embedded.return_value.ratio = .48
+            page = web_view.WebView(w, Mock(), 123, Mock())
+            try:
+                embedded.return_value.mount.assert_called_once_with(page.slot)
+                self.assertEqual(len(page.toolbar_buttons), 10)
+                self.assertTrue(all(b.winfo_ismapped() for b in page.toolbar_buttons))
+                page.toggle_fit()
+                self.assertFalse(page.trim)
+                page.toggle_fit()
+                self.assertTrue(page.trim)
+                for index in range(len(web_view.ARTICLES)):
+                    page.select(index)
+                    w.update()
+                    self.assertEqual(page.page.document.getElementById("preview").widget, page.slot)
+                    self.assertGreater(page.slot.winfo_height(), 150)
+                    self.assertTrue(page.slot.winfo_ismapped())
+            finally:
+                page.destroy()
+            embedded.return_value.detach.assert_called_once()
+
+    def test_keyboard_unicode_and_target_guard(self):
+        w = self.ui
+        w.show_devices([self.phone, self.wifi], 0)
+        p = Mock()
+        p.poll.return_value = None
+        w.processes[self.phone.serial] = p
+        text = "一行 中文\nabc 🪴"
+        try:
+            w.open_keyboard()
+            w.keyboard_editor.insert("1.0", text)
+            with patch.object(w, "clipboard_clear") as clear, patch.object(w, "clipboard_append") as copy, \
+                    patch.object(app.mirror_window, "find_window", return_value=99), \
+                    patch.object(app.mirror_window, "_shortcut", return_value=True) as post:
+                w.tree.selection_set(self.wifi.serial)
+                w.keyboard_submit.invoke()
+                clear.assert_not_called()
+                w.tree.selection_set(self.phone.serial)
+                w.keyboard_submit.invoke()
+                copy.assert_called_once_with(text)
+                post.assert_called_once_with(99, [0x12, 0x56])
+                self.assertEqual(w.keyboard_editor.get("1.0", "end-1c"), "")
+        finally:
+            w.keyboard_window.destroy()
+            w.processes.clear()
+
+    def test_sidebar_placement(self):
+        work = (0, 0, 1200, 800)
+        self.assertEqual(sidebar.placement((100, 100, 400, 700), work, 40, 350, 5), (405, 225))
+        self.assertEqual(sidebar.placement((800, 100, 1200, 700), work, 40, 350, 5), (755, 225))
+        self.assertEqual(sidebar.placement(work, work, 40, 350, 5), (1155, 225))
+        self.assertEqual(sidebar.placement((-700, 0, -300, 100), (-1000, 0, 0, 800), 40, 350, 5), (-295, 0))
+
+    @unittest.skipUnless(os.name == "nt", "Windows foreground window")
+    def test_sidebar_hidden_for_main_window_and_toolbox(self):
+        mw = app.mirror_window
+        w = self.ui
+        video = tk.Toplevel(w)
+        video.title("MirrorDesk · test")
+        video.geometry("300x500+100+50")
+        try:
+            w.open_utilities_panel()
+            w.update()
+            p = Mock(pid=os.getpid())
+            p.poll.return_value = None
+            hwnd = mw.user.GetAncestor(video.winfo_id(), 2)
+            self.assertEqual(mw.find_window(p), hwnd)
+            with patch.object(mw.user, "GetForegroundWindow", return_value=hwnd) as foreground:
+                rect, _ = mw.sidebar_bounds(p)
+                self.assertGreater(rect[2], rect[0])
+                for other in (w, w.utilities_window):
+                    foreground.return_value = mw.user.GetAncestor(other.winfo_id(), 2)
+                    self.assertIsNone(mw.sidebar_bounds(p))
+                foreground.return_value = hwnd
+                with patch.object(mw.user, "IsIconic", return_value=True):
+                    self.assertIsNone(mw.sidebar_bounds(p))
+        finally:
+            video.destroy()
+            w.utilities_window.destroy()
+
+    def test_sidebar_lifecycle_and_hover(self):
+        w = self.ui
+        self.assertTrue(w.sidebar_enabled.get())
+        self.assertIsNone(w.sidebar.timer)
+        w.show_devices([self.phone, self.wifi], 0)
+        p = Mock()
+        p.poll.return_value = None
+        w.processes[self.phone.serial] = p
+        bar = w.sidebar
+        bounds = ((100, 0, 500, 800), (0, 0, 1200, 900))
+        try:
+            with patch.object(app.mirror_window, "sidebar_bounds", return_value=bounds) as get_bounds:
+                w.update_actions()
+                timer = bar.timer
+                self.assertIsNotNone(timer)
+                w.update_actions()
+                self.assertEqual(bar.timer, timer)
+                w.update()
+                win = bar.window
+                with patch.object(win, "winfo_pointerxy", return_value=(-100, -100)):
+                    bar.position(*bounds)
+                    w.update_idletasks()
+                    self.assertAlmostEqual(float(win.attributes("-alpha")), .35, places=2)
+                    self.assertFalse(win.attributes("-topmost"))
+                    self.assertEqual(win.winfo_rootx(), bounds[0][2]+1)
+                    if os.name == "nt":
+                        user = app.mirror_window.user
+                        handle = user.GetAncestor(win.winfo_id(), 2)
+                        self.assertTrue(user.GetWindowLongW(handle, -20) & 0x08000000)
+                with patch.object(win, "winfo_pointerxy", return_value=(win.winfo_rootx()+1, win.winfo_rooty()+1)):
+                    bar.position(*bounds)
+                    w.update_idletasks()
+                    self.assertEqual(float(win.attributes("-alpha")), 1)
+                    self.assertIn("键盘输入", bar.buttons[3].cget("text"))
+                for visible in (False, True):
+                    get_bounds.return_value = bounds if visible else None
+                    w.after_cancel(bar.timer)
+                    bar.tick()
+                    w.update_idletasks()
+                    self.assertEqual(bool(win.winfo_ismapped()), visible)
+                    self.assertIs(bar.target, p if visible else None)
+                with patch.object(w, "send_keyevent") as send:
+                    bar.invoke(0)
+                    w.tree.selection_set(self.wifi.serial)
+                    bar.invoke(0)
+                    send.assert_called_once_with(4)
+        finally:
+            w.sidebar_switch.invoke()
+            w.processes.clear()
+        self.assertIsNone(bar.timer)
+        self.assertIsNone(bar.window)
+        w.sidebar_switch.invoke()
+        self.assertTrue(w.sidebar_enabled.get())
+        self.assertIsNone(bar.timer)
+
+    def test_main_layout(self):
+        w = self.ui
+        for width, height in ((800, 540), (960, 640), (1280, 750)):
+            w.geometry(f"{w.px(width)}x{w.px(height)}")
+            w.update()
+            self.assertTrue(w.main_action.winfo_ismapped())
+            gap = w.quick_buttons[0][0].winfo_rooty() - w.device_details.winfo_rooty() - w.device_details.winfo_height()
+            self.assertTrue(0 <= gap <= w.px(20), gap)
+            for item in (w.device_details, w.sidebar_switch, *(b for b, _ in w.quick_buttons)):
+                self.assertGreaterEqual(item.winfo_height(), item.winfo_reqheight())
+                self.assertGreaterEqual(item.winfo_width(), item.winfo_reqwidth())
+            self.assertGreaterEqual(w.record_action.winfo_width(), w.record_action.winfo_reqwidth())
+            for switch in w.projection_switches:
+                self.assertGreaterEqual(switch.winfo_width(), switch.winfo_reqwidth())
+                self.assertLessEqual(switch.winfo_x() + switch.winfo_width(), switch.master.winfo_width())
+
+
+if __name__ == "__main__":
+    unittest.main()

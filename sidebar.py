@@ -1,0 +1,151 @@
+"""Floating controls for the selected scrcpy video session."""
+import tkinter as tk
+
+import mirror_window
+from symbols import icon
+
+
+BASE = "#f5f9ff"
+HOVER = "#dbeaff"
+TEXT = "#254262"
+IDLE_ALPHA = .35
+
+
+def placement(rect, work, width, height, gap):
+    left, top, right, bottom = rect
+    x0, y0, x1, y1 = work
+    if right + gap + width <= x1:
+        x = right + gap
+    elif left - gap - width >= x0:
+        x = left - gap - width
+    else:
+        x = right - gap - width
+    y = (top + bottom - height) // 2
+    return max(x0, min(x, x1-width)), max(y0, min(y, y1-height))
+
+
+class Sidebar:
+    def __init__(self, app):
+        self.app = app
+        self.window = self.timer = self.target = None
+        self.buttons = []
+        self.actions = [
+            ("back", "返回", lambda: app.send_keyevent(4)),
+            ("home", "主页", lambda: app.send_keyevent(3)),
+            ("tasks", "多任务", lambda: app.send_keyevent(187)),
+            ("keyboard", "键盘输入", app.open_keyboard),
+            ("louder", "音量加", lambda: app.send_keyevent(24)),
+            ("quieter", "音量减", lambda: app.send_keyevent(25)),
+            ("camera", "截图", app.capture_screenshot),
+            ("power", "手机息屏", lambda: app.set_device_screen(app.screen_off.get())),
+            ("full", "进入全屏", self.fullscreen),
+        ]
+
+    def fullscreen(self):
+        self.app.fullscreen.set(not self.app.fullscreen.get())
+        self.app.fullscreen_changed()
+
+    def toggle(self):
+        if self.app.sidebar_enabled.get():
+            self.app.status.configure(text="点击投屏画面显示侧栏，移入鼠标可查看功能名称")
+            self.app.update_actions()
+        else:
+            self.close()
+            self.app.status.configure(text="投屏侧栏已关闭")
+
+    def sync(self, projecting):
+        if not projecting or not self.app.sidebar_enabled.get() or self.app.closing:
+            self.close()
+        elif self.timer is None:
+            self.timer = self.app.after(0, self.tick)
+
+    def close(self):
+        if self.timer:
+            self.app.after_cancel(self.timer)
+            self.timer = None
+        if self.window:
+            self.window.destroy()
+            self.window = None
+        self.buttons.clear()
+        self.target = None
+
+    def invoke(self, i):
+        device = self.app.selected_device_silent()
+        if (device and device.state == "device" and self.target is not None
+                and self.app.processes.get(device.serial) is self.target and self.target.poll() is None):
+            self.actions[i][2]()
+
+    def create(self):
+        win = self.window = tk.Toplevel(self.app, bg=BASE)
+        win.withdraw()
+        win.overrideredirect(True)
+        win.attributes("-alpha", IDLE_ALPHA)
+        mirror_window.prepare_sidebar(win)
+        self.last = None
+        for i, (symbol, _, _) in enumerate(self.actions):
+            btn = tk.Label(win, bg=BASE, fg=TEXT, bd=0, padx=0, pady=0, cursor="hand2",
+                           font=("Microsoft YaHei UI", 10))
+            btn.icons = [icon(self.app, symbol, self.app.px(21), TEXT, color) for color in (BASE, HOVER)]
+            btn.configure(image=btn.icons[0])
+            btn.bind("<Enter>", lambda e: e.widget.configure(bg=HOVER, image=e.widget.icons[1]))
+            btn.bind("<Leave>", lambda e: e.widget.configure(bg=BASE, image=e.widget.icons[0]))
+            btn.bind("<ButtonRelease-1>", lambda e, n=i: self.invoke(n)
+                     if 0 <= e.x < e.widget.winfo_width() and 0 <= e.y < e.widget.winfo_height() else None)
+            self.buttons.append(btn)
+
+    def tick(self):
+        app = self.app
+        self.timer = None
+        if app.closing or not app.sidebar_enabled.get():
+            self.close()
+            return
+        d = app.selected_device_silent()
+        process = app.processes.get(d.serial) if d and d.state == "device" else None
+        if not process or process.poll() is not None:
+            self.close()
+            return
+        bounds = mirror_window.sidebar_bounds(process)
+        if not bounds:
+            self.target = None
+            if self.window and self.window.winfo_ismapped():
+                self.window.withdraw()
+                self.last = None
+        else:
+            if not self.window:
+                self.create()
+            self.target = process
+            self.position(*bounds)
+        self.timer = app.after(85 if bounds else 200, self.tick)
+
+    def position(self, rect, work):
+        win, p = self.window, self.app.px
+        row = min(p(39), (work[3]-work[1])//len(self.actions))
+        height, width = row * len(self.actions), p(38)
+        x, y = placement(rect, work, width, height, 1)
+        mx, my = win.winfo_pointerxy()
+        inside = (win.winfo_ismapped() and win.winfo_rootx() <= mx < win.winfo_rootx()+win.winfo_width()
+                  and win.winfo_rooty() <= my < win.winfo_rooty()+win.winfo_height())
+        extra = p(78) if inside else 0
+        flip = x + width + extra > work[2] or (x < rect[0] and x-extra >= work[0])
+        if flip:
+            x -= extra
+        state = x, y, row, inside, flip, self.app.screen_off.get(), self.app.fullscreen.get()
+        if self.last == state:
+            return
+        self.last = state
+        win.attributes("-alpha", 1.0 if inside else IDLE_ALPHA)
+        win.geometry(f"{width+extra}x{height}+{x}+{y}")
+        for i, (symbol, caption, _) in enumerate(self.actions):
+            if symbol == "power" and self.app.screen_off.get():
+                caption = "手机亮屏"
+            if symbol == "full" and self.app.fullscreen.get():
+                caption = "退出全屏"
+            btn = self.buttons[i]
+            btn.configure(text=("   " + caption if not flip else caption + "   ") if inside else "",
+                          compound="right" if flip else "left",
+                          anchor=("e" if flip else "w") if inside else "center",
+                          padx=p(8) if inside else 0)
+            btn.place(x=0, y=i*row, width=width+extra, height=row)
+        if not win.winfo_ismapped():
+            win.deiconify()
+            mirror_window.raise_sidebar(win)

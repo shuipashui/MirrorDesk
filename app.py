@@ -1,0 +1,2657 @@
+import json
+import shlex
+import os
+import queue
+import uuid
+import re
+import signal
+import shutil
+import socket
+import ipaddress
+import posixpath
+from desktop import Desktop, Switch, FONT, BLUE, SLATE
+import mirror_window
+from device_watch import DeviceWatch, read_status
+from projection_keys import ProjectionKeys
+import subprocess
+import threading
+import time
+from datetime import datetime
+import tkinter as tk
+from dataclasses import dataclass
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+
+APP_NAME = "MirrorDesk"
+CONFIG_PATH = Path.home() / ".mirrordesk.json"
+PHONE_ACTIONS = {
+    "通知栏": ("cmd", "statusbar", "expand-notifications"),
+    "快捷设置": ("cmd", "statusbar", "expand-settings"),
+    "收起面板": ("cmd", "statusbar", "collapse"),
+    "手机设置": ("am", "start", "-a", "android.settings.SETTINGS"),
+    "上一首": ("cmd", "media_session", "dispatch", "previous"),
+    "播放/暂停": ("cmd", "media_session", "dispatch", "play-pause"),
+    "播放": ("cmd", "media_session", "dispatch", "play"),
+    "暂停": ("cmd", "media_session", "dispatch", "pause"),
+    "下一首": ("cmd", "media_session", "dispatch", "next"),
+}
+
+# Filter on the phone. Do not send track titles, position or artwork to the log.
+MEDIA_QUERY = (
+    "dumpsys media_session | sed -n "
+    "-e '/Media button session is /p' -e '/Sessions Stack/p' -e '/(userId=/p' "
+    "-e '/^[[:space:]]*active=/p' -e '/^[[:space:]]*state=null/p' "
+    r"-e 's/^[[:space:]]*state=PlaybackState *{state=\([^,}]*\).*/state=\1/p'"
+)
+
+
+def media_playing(output):
+    """Resolve the Android media-key recipient, with an active-session fallback."""
+    target = header = ""
+    active = True
+    states = []
+    for line in map(str.strip, output.splitlines()):
+        if line.startswith("Media button session is "):
+            target = line.removeprefix("Media button session is ").strip()
+        elif line.startswith("Sessions Stack"):
+            header, active = "", True
+        elif "(userId=" in line:
+            header, active = line, True
+        elif line.startswith("active="):
+            active = line == "active=true"
+        elif line.startswith("state="):
+            # Older Android versions print 3, newer versions print PLAYING(3).
+            match = re.search(r"\d+", line)
+            if not active or not match:
+                continue
+            playing = int(match[0]) in (3, 4, 5, 6, 8, 9, 10, 11)
+            if target and header.endswith(target):
+                return playing
+            states.append(playing)
+    return any(states) if states else None
+
+
+# ADB's serial alone does not tell us how a connection was discovered.  Keep
+# the transport (USB/Wi-Fi) and the user-visible source separate so a device
+# discovered through pairing or mDNS remains identifiable after refreshes.
+CONNECTION_USB = "USB"
+CONNECTION_TCPIP = "Wi-Fi TCP/IP"
+CONNECTION_PAIRING = "Android 11+ 无线调试"
+CONNECTION_MDNS = "mDNS"
+CONNECTION_USB_TCPIP = "USB 切换 TCP/IP"
+
+
+@dataclass
+class Device:
+    serial: str
+    state: str
+    model: str = ""
+    transport: str = "USB"
+    connection: str = "USB"
+
+    @property
+    def label(self):
+        name = self.model or "Android device"
+        return f"{name}  ·  {self.serial}"
+
+    @property
+    def host(self):
+        return self.serial.rsplit(":", 1)[0] if self.transport == "Wi-Fi" else ""
+
+
+@dataclass
+class WirelessTestResult:
+    address: str
+    phone_ip: str
+    port_open: bool
+    adb_connected: bool
+    adb_output: str = ""
+
+
+@dataclass
+class RecordingSettings:
+    path: str
+    format: str
+    duration: int
+    include_audio: bool
+
+
+class CommandRunner:
+    def __init__(self, log):
+        self.log = log
+
+    def run(self, command, timeout=12):
+        try:
+            result = subprocess.run(command, capture_output=True, text=False,
+                                    timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            output = "\n".join(value for value in (decode_output(result.stdout), decode_output(result.stderr)) if value).strip("\r\n")
+            if output:
+                self.log(output)
+            return result.returncode, output
+        except FileNotFoundError:
+            self.log(f"找不到工具: {command[0]}")
+            return 127, ""
+        except OSError as exc:
+            self.log(f"无法启动工具 {command[0]}：{exc}")
+            return 126, str(exc)
+        except subprocess.TimeoutExpired:
+            self.log(f"命令超时: {command[0]}")
+            return 124, ""
+
+
+class ToolTip:
+    def __init__(self, widget, text):
+        self.widget = widget
+        self.text = text
+        self.window = None
+        widget.bind("<Enter>", self.show, add=True)
+        widget.bind("<Leave>", self.hide, add=True)
+
+    def show(self, _event=None):
+        if self.window or not self.text:
+            return
+        x = self.widget.winfo_rootx() + 12
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+        self.window = tk.Toplevel(self.widget)
+        self.window.wm_overrideredirect(True)
+        label = tk.Label(self.window, text=self.text, justify="left", bg="#17212b", fg="#ffffff",
+                         padx=8, pady=5, font=("Segoe UI", 9), wraplength=280)
+        label.pack()
+        self.window.update_idletasks()
+        screen_width = self.widget.winfo_screenwidth()
+        screen_height = self.widget.winfo_screenheight()
+        x = min(x, max(0, screen_width - self.window.winfo_reqwidth() - 8))
+        y = min(y, max(0, screen_height - self.window.winfo_reqheight() - 8))
+        self.window.wm_geometry(f"+{x}+{y}")
+
+    def hide(self, _event=None):
+        if self.window:
+            self.window.destroy()
+            self.window = None
+
+
+def decode_output(value):
+    if not value:
+        return ""
+    try:
+        decoded = value.decode("utf-8")
+        if "\ufffd" not in decoded:
+            return decoded
+    except UnicodeDecodeError:
+        pass
+    return value.decode("mbcs", errors="replace")
+
+
+class MirrorDesk(Desktop, tk.Tk):
+    def __init__(self):
+        mirror_window.enable_dpi()
+        super().__init__()
+        self.density = max(1, round(self.winfo_fpixels("1i") / 96, 2))
+        self.title(APP_NAME)
+        width = min(self.px(960), self.winfo_screenwidth()-self.px(28))
+        height = min(self.px(598), self.winfo_screenheight()-self.px(88))
+        self.geometry(f"{width}x{height}")
+        self.minsize(min(width, self.px(800)), min(height, self.px(540)))
+        self.closing = False
+        self.devices = []
+        self.events = queue.Queue()
+        self.media_serial = self.media_timer = None
+        self.media_version = 0
+        self.media_busy = False
+        self.media_action = None
+        self.media_grace = 0
+        self.device_watch = DeviceWatch(self.events)
+        self.processes = {}
+        self.audio_processes = {}
+        self.audio_pending = {}
+        self.audio_enabled = {}
+        self.fullscreen_enabled = {}
+        self.panel_off = {}
+        self.panel_requests = {}
+        self.option_serial = None
+        self.fullscreen_requests = {}
+        self.recordings = {}
+        self.stopping = set()
+        self.recording_paths = {}
+        self.recording_settings = {}
+        self.recording_errors = {}
+        self.screenshot_jobs = set()
+        self.action_buttons = {}
+        self.clipboard_sync = tk.BooleanVar(value=False)
+        self.last_local_clipboard = ""
+        self.last_device_clipboard = ""
+        self.clipboard_pull_in_progress = False
+        self.shortcut_bindings = []
+        self.connection_sources = {}
+        self.refresh_pending = False
+        self.preferred_serial = None
+        self.refresh_in_progress = False
+        self.config_data = self.load_config()
+        self.position_save = None
+        if not isinstance(self.config_data.get("video_positions"), dict):
+            self.config_data["video_positions"] = {}
+        self.f4_enabled = tk.BooleanVar(value=self.config_data.get("f4_enabled") is not False)
+        self.f4_note = tk.StringVar(value="投屏时全局生效。按一次最小化，再按一次恢复到最前。")
+        self.projection_keys = ProjectionKeys(self)
+        self.preferred_serial = self.config_data.get("last_device_serial")
+        for item in self.config_data.get("recent_wireless", []):
+            if isinstance(item, dict) and item.get("address"):
+                self.connection_sources[item["address"]] = item.get("source", CONNECTION_TCPIP)
+        self.wireless_test_in_progress = False
+        self.network_probe_in_progress = False
+        bundled = Path(__file__).resolve().parent / "tools" / "scrcpy" / "scrcpy-win64-v4.1"
+        self.adb = self.resolve_tool(self.config_data.get("adb"), bundled / "adb.exe", "adb")
+        self.scrcpy = self.resolve_tool(self.config_data.get("scrcpy"), bundled / "scrcpy.exe", "scrcpy")
+        self.build_style()
+        self.build_ui()
+        self.bind("<Map>", self.media_visibility, add=True)
+        self.bind("<Unmap>", self.media_visibility, add=True)
+        self.bind("<FocusIn>", self.media_visibility, add=True)
+        self.configure_shortcuts(silent=True)
+        self.after(100, self.consume_events)
+        self.refresh_devices()
+        self.after(1500, self.usb_watch_tick)
+        self.after(700, self.sync_fullscreen)
+        self.after(1800, self.clipboard_sync_tick)
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    def load_config(self):
+        try:
+            config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if not isinstance(config, dict):
+                return {}
+            for key in ("recent_wireless", "paired_wireless"):
+                if not isinstance(config.get(key), list):
+                    config[key] = []
+            return config
+        except (OSError, ValueError):
+            return {}
+
+    @staticmethod
+    def resolve_tool(configured, bundled_path, command_name):
+        configured_path = Path(configured) if configured else None
+        if configured_path and configured_path.is_file():
+            return str(configured_path)
+        if bundled_path.is_file():
+            return str(bundled_path)
+        return shutil.which(command_name) or command_name
+
+    def save_config(self):
+        try:
+            CONFIG_PATH.write_text(json.dumps(self.config_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError as exc:
+            self.log(f"无法保存设置：{exc}")
+
+    def remember_connection(self, device, source=None):
+        self.config_data["last_device_serial"] = device.serial
+        self.config_data["last_device_model"] = device.model
+        if device.transport == "Wi-Fi":
+            recent = [item for item in self.config_data.get("recent_wireless", [])
+                      if isinstance(item, dict) and item.get("address") != device.serial]
+            recent.insert(0, {"address": device.serial, "model": device.model,
+                              "source": source or device.connection,
+                              "last_success": datetime.now().isoformat(timespec="seconds")})
+            self.config_data["recent_wireless"] = recent[:8]
+            self.config_data["last_wireless_address"] = device.serial
+        try:
+            self.save_config()
+        except OSError as exc:
+            self.log(f"保存最近连接失败: {exc}")
+
+    def remember_pairing(self, pairing_address, connect_address):
+        """Persist successful Android 11+ pairing endpoints, never the pairing code."""
+        try:
+            _host, _port, pairing_address = self.parse_adb_address(pairing_address)
+            _host, _port, connect_address = self.parse_adb_address(connect_address)
+        except ValueError:
+            return
+        paired = [item for item in self.config_data.get("paired_wireless", [])
+                  if isinstance(item, dict) and item.get("connect_address") != connect_address]
+        paired.insert(0, {"pairing_address": pairing_address,
+                          "connect_address": connect_address,
+                          "last_paired": datetime.now().isoformat(timespec="seconds")})
+        self.config_data["paired_wireless"] = paired[:8]
+        try:
+            self.save_config()
+        except OSError as exc:
+            self.log(f"保存无线配对记录失败: {exc}")
+
+    def make_button(self, parent, text, command, tooltip="", action_key=None, style=None):
+        button = ttk.Button(parent, text=text, command=command, style=style) if style else ttk.Button(parent, text=text, command=command)
+        if tooltip:
+            ToolTip(button, tooltip)
+        if action_key:
+            buttons = self.action_buttons.setdefault(action_key, [])
+            buttons[:] = [b for b in buttons if b.winfo_exists()]
+            buttons.append(button)
+            if action_key in self.busy:
+                button.state(["disabled"])
+        return button
+
+    def center_window(self, window, width=None, height=None):
+        """Place a child window within the visible area of the main window."""
+        window.update_idletasks()
+        width = min(self.px(width) if width else window.winfo_reqwidth(), window.winfo_screenwidth()-self.px(30))
+        height = min(self.px(height) if height else window.winfo_reqheight(), window.winfo_screenheight()-self.px(80))
+        left = self.winfo_rootx() + max(0, (self.winfo_width() - width) // 2)
+        top = self.winfo_rooty() + max(0, (self.winfo_height() - height) // 2)
+        screen_width = window.winfo_screenwidth()
+        screen_height = window.winfo_screenheight()
+        left = max(0, min(left, screen_width - width))
+        top = max(0, min(top, screen_height - height))
+        window.geometry(f"{width}x{height}+{left}+{top}")
+
+    def open_utilities_panel(self):
+        body = self.dialog_body("工具箱")
+        if body is None:
+            return
+        self.utilities_window = body.master
+        p = self.px
+
+        self.utility_buttons = []
+        self.utility_device = ttk.Label(body, style="Sub.TLabel", anchor="w", width=1)
+        self.utility_device.pack(fill="x", pady=(0, p(12)))
+
+        def section(title, items):
+            ttk.Label(body, text=title, style="Section.TLabel").pack(anchor="w")
+            row = ttk.Frame(body)
+            row.pack(fill="x", pady=(p(5), p(10)))
+            for i, (caption, command, *key) in enumerate(items):
+                row.columnconfigure(i % 4, weight=1, uniform="tools")
+                button = self.make_button(row, caption, command, action_key=key[0] if key else None,
+                                          style="Tool.TButton")
+                self.utility_buttons.append((button, key[0] if key else None))
+                button.configure(width=12, cursor="hand2", padding=(p(7), p(5)))
+                button.grid(row=i//4, column=i%4, sticky="ew", padx=(0 if i%4 == 0 else p(7), 0),
+                            pady=(p(6) if i >= 4 else 0, 0))
+
+        section("手机控制", [
+            ("返回", lambda: self.send_keyevent(4)), ("主页", lambda: self.send_keyevent(3)),
+            ("多任务", lambda: self.send_keyevent(187)), ("键盘输入", self.open_keyboard),
+            ("息屏", lambda: self.set_device_screen(False)), ("亮屏", lambda: self.set_device_screen(True)),
+            ("音量减", lambda: self.send_keyevent(25)), ("音量加", lambda: self.send_keyevent(24)),
+            *[(name, lambda n=name: self.phone_action(n)) for name in ("通知栏", "快捷设置", "收起面板", "手机设置")]])
+        section("媒体播放", [(name, lambda n=name: self.phone_action(n))
+                            for name in ("上一首", "播放", "暂停", "下一首")])
+        section("文件与应用", [
+            ("发送文件", self.send_files, "file_transfer"), ("手机文件", self.open_file_browser, "file_browser"),
+            ("安装 APK", self.install_apk, "apk_install"), ("卸载应用", self.open_uninstall_dialog, "apk_uninstall")])
+        section("截图与设备", [
+            ("保存截图", self.capture_screenshot, "screenshot"), ("批量截图", self.batch_screenshot, "screenshot"),
+            ("设备信息", self.load_device_info, "device_info"), ("ADB Shell", self.open_shell)])
+        ttk.Separator(body).pack(fill="x", pady=p(4))
+        row = ttk.Frame(body)
+        row.pack(fill="x", pady=(p(8), 0))
+        Switch(row, "双向同步剪贴板", self.clipboard_sync, self.on_clipboard_toggle).pack(side="left")
+        self.make_button(row, "关闭", body.master.destroy).pack(side="right")
+        self.utility_target = None
+        self.utility_feedback = ttk.Label(row, text="部分手机不支持剪贴板同步", width=1, style="Sub.TLabel")
+        self.utility_feedback.pack(side="left", fill="x", expand=True, padx=p(10))
+        self.update_actions()
+        self.center_window(body.master)
+
+    def set_action_busy(self, action_key, busy, text=None):
+        if busy:
+            self.busy.add(action_key)
+        else:
+            self.busy.discard(action_key)
+        live = [b for b in self.action_buttons.get(action_key, []) if b.winfo_exists()]
+        self.action_buttons[action_key] = live
+        for button in live:
+            button.configure(state="disabled" if busy else "normal")
+        if action_key in ("screenshot", "file_browser", "apk_install", "device_info", "file_transfer", "apk_uninstall"):
+            self.update_actions()
+        if text:
+            self.status.configure(text=text)
+
+    def log(self, message):
+        self.events.put(("log", f"[{datetime.now().strftime('%H:%M:%S')}] {message}"))
+
+    def log_separator(self, title):
+        self.log("=" * 12 + " " + title + " " + "=" * 12)
+
+    def clear_log(self):
+        self.log_box.configure(state="normal")
+        self.log_box.delete("1.0", "end")
+        self.log_box.configure(state="disabled")
+        self.log("日志已清空")
+
+    def consume_events(self):
+        if self.closing:
+            return
+        while not self.events.empty():
+            kind, value = self.events.get()
+            if kind == "devices_changed" and value is self.device_watch and self.usb_watch.get():
+                if self.refresh_in_progress:
+                    self.refresh_pending = True
+                else:
+                    self.refresh_devices(silent=True)
+            if kind == "panel":
+                self.panel_confirmed(*value)
+            if kind == "media":
+                self.media_result(*value)
+            if kind == "log":
+                self.log_box.configure(state="normal")
+                self.log_box.insert("end", value + "\n")
+                if int(self.log_box.index("end-1c").split(".")[0]) > 1500:
+                    self.log_box.delete("1.0", "251.0")
+                self.log_box.see("end")
+                self.log_box.configure(state="disabled")
+        self.after(100 if self.processes or self.recordings else 300, self.consume_events)
+
+    def selected_device(self):
+        selection = self.tree.selection()
+        if not selection:
+            self.status.configure(text="请先从左侧设备列表选择一台设备")
+            return None
+        return next((d for d in self.devices if d.serial == selection[0]), None)
+
+    def set_network_hint(self, text, level="info"):
+        colors = {
+            "ok": ("#e7f6ec", "#176b35"),
+            "info": ("#eff5ff", "#355787"),
+            "warning": ("#fff7e6", "#8a5a00"),
+            "error": ("#fdecec", "#a12622"),
+        }
+        background, foreground = colors.get(level, colors["info"])
+        self.network_hint.configure(text=text, bg=background, fg=foreground)
+
+    def update_network_hint(self, found):
+        ready = [d for d in found if d.state == "device"]
+        if not self.adb_ok:
+            self.set_network_hint("检测失败，请检查工具路径。", "error")
+        elif any(d.transport == "Wi-Fi" for d in ready):
+            self.set_network_hint("已连接无线设备。选择 Wi-Fi 行投屏即可拔线。", "ok")
+        elif ready:
+            self.set_network_hint("USB 已连接，投屏期间请保持数据线连接。", "ok")
+        elif any(d.state == "unauthorized" for d in found):
+            self.set_network_hint("请在手机上允许 USB 调试。", "warning")
+        elif found:
+            self.set_network_hint("设备离线，请重新连接。", "warning")
+        else:
+            self.set_network_hint("没有数据线？手机和电脑连接同一 Wi-Fi 后，可尝试无线配对。")
+
+    def session_label(self, serial):
+        states = []
+        mirror = self.processes.get(serial)
+        recording = self.recordings.get(serial)
+        if mirror and mirror.poll() is None:
+            states.append("投屏中")
+        if recording and recording.poll() is None:
+            states.append("录制中")
+        return " / ".join(states) or "空闲"
+
+    def update_device_row(self, serial):
+        device = next((item for item in self.devices if item.serial == serial), None)
+        if device and self.tree.exists(serial):
+            self.tree.item(serial, values=self.device_values(device))
+        self.update_actions()
+
+    def selected_device_silent(self):
+        selection = self.tree.selection()
+        return next((d for d in self.devices if d.serial == selection[0]), None) if selection else None
+
+    def refresh_devices(self, silent=False):
+        if self.closing:
+            return
+        if self.refresh_in_progress:
+            if not silent:
+                self.refresh_pending = True
+            return
+        self.refresh_in_progress = True
+        if not silent:
+            self.set_action_busy("refresh", True, "正在刷新设备…")
+        def work():
+            runner = CommandRunner((lambda _: None) if silent else self.log)
+            code, output = runner.run([self.adb, "devices", "-l"], timeout=8)
+            found = self.parse_adb_devices(output, self.connection_sources) if not code else []
+            if not self.closing:
+                self.after(0, lambda: self.show_devices(found, code, silent))
+        threading.Thread(target=work, daemon=True).start()
+
+    @staticmethod
+    def parse_adb_devices(output, sources=None):
+        sources = sources or {}
+        found = []
+        for line in output.splitlines():
+            parts = line.split()
+            if len(parts) < 2 or parts[0] == "List" or parts[1] not in ("device", "unauthorized", "offline"):
+                continue
+            serial = parts[0]
+            model = next((x.split(":", 1)[1].replace("_", " ") for x in parts[2:] if x.startswith("model:")), "")
+            transport = "Wi-Fi" if ":" in serial or "._adb-tls-connect._tcp" in serial else "USB"
+            source = sources.get(serial, "USB" if transport == "USB" else "Wi-Fi TCP/IP")
+            found.append(Device(serial, parts[1], model, transport, source))
+        return found
+
+    def show_devices(self, found, code, silent=False):
+        self.refresh_in_progress = False
+        self.set_action_busy("refresh", False)
+        pending = self.refresh_pending
+        if pending:
+            self.refresh_pending = False
+            self.after_idle(self.refresh_devices)
+        ok = code == 0
+        if silent and ok == self.adb_ok and found == self.devices and not self.preferred_serial:
+            return
+        self.adb_ok = ok
+        current = self.selected_device_silent()
+        self.devices = found
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        for device in found:
+            self.tree.insert("", "end", iid=device.serial, values=self.device_values(device))
+        ready = [d for d in found if d.state == "device"]
+        preferred = next((d for d in ready if d.serial == self.preferred_serial), None)
+        same = next((d for d in ready if current and d.serial == current.serial), None)
+        chosen = preferred or same or next(iter(ready or found), None)
+        if chosen:
+            self.tree.selection_set(chosen.serial)
+            self.tree.focus(chosen.serial)
+            self.tree.see(chosen.serial)
+            self.no_devices.place_forget()
+        else:
+            self.no_devices.configure(text="暂未发现设备" if ok else "ADB 不可用")
+            self.no_devices.place(relx=.5, rely=.52, anchor="center")
+        if preferred or (not silent and not pending):
+            self.preferred_serial = None
+        self.list_title.configure(text=f"我的设备  {len(found)}" if found else "我的设备")
+        self.tool_status.configure(text="●  ADB 就绪" if ok else "●  ADB 不可用",
+                                   fg="#187866" if ok else "#b93247")
+        self.status.configure(text=(f"已连接 {len(ready)} 台设备" if ready else "等待设备连接") if ok
+                              else "请查看运行日志")
+        self.update_network_hint(found)
+        self.update_selection()
+
+    def usb_watch_changed(self):
+        if self.usb_watch.get():
+            self.refresh_devices()
+            self.device_watch.start()
+        else:
+            self.device_watch.close()
+            self.device_watch = DeviceWatch(self.events)
+        self.status.configure(text="自动检测已开启" if self.usb_watch.get() else "自动检测已关闭，请手动刷新")
+
+    def usb_watch_tick(self):
+        if self.closing:
+            return
+        if self.usb_watch.get():
+            if not self.device_watch.worker and self.adb_ok:
+                self.device_watch.start()
+            elif not self.device_watch.connected.is_set() and not self.refresh_in_progress:
+                self.refresh_devices(silent=True)
+        self.after(5000, self.usb_watch_tick)
+
+    def open_pairing(self):
+        dialog = self.new_dialog("pair")
+        if dialog is None:
+            return
+        dialog.title("Android 无线配对")
+        dialog.resizable(False, False)
+        dialog.transient(self)
+        body = ttk.Frame(dialog, padding=18)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="Android 11+ 无线调试", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(body, text="步骤 1：手机与电脑连接同一个 Wi-Fi。\n步骤 2：手机打开 开发者选项 → 无线调试 → 使用配对码配对。\n步骤 3：填写配对端口和 6 位配对码；两个端口通常不同。\n步骤 4：返回无线调试页，填写调试地址并连接。", style="Sub.TLabel", wraplength=self.px(430)).pack(anchor="w", pady=(4, 14))
+        form = ttk.Frame(body, style="Card.TFrame")
+        form.pack(fill="x")
+        ttk.Label(form, text="配对地址（IP:端口）").grid(row=0, column=0, sticky="w", padx=8, pady=8)
+        pair_address = ttk.Entry(form, width=28); pair_address.grid(row=0, column=1, padx=8, pady=8)
+        ttk.Label(form, text="6 位配对码").grid(row=1, column=0, sticky="w", padx=8, pady=8)
+        pair_code = ttk.Entry(form, width=12); pair_code.grid(row=1, column=1, sticky="w", padx=8, pady=8)
+        connect_address = ttk.Entry(form, width=28)
+        ttk.Label(form, text="调试地址（IP:端口）").grid(row=2, column=0, sticky="w", padx=8, pady=8)
+        connect_address.grid(row=2, column=1, padx=8, pady=8)
+        result = ttk.Label(body, text="", style="Sub.TLabel", wraplength=self.px(430))
+        result.pack(anchor="w", pady=(12, 4))
+        def do_pair():
+            code = pair_code.get().strip()
+            address = pair_address.get().strip()
+            if ":" not in address:
+                result.configure(text="请填写完整的配对地址和端口"); return
+            if not re.fullmatch(r"[0-9]{6}", code):
+                result.configure(text="配对码必须是 6 位数字"); return
+            try:
+                _host, _port, canonical_pair = self.parse_adb_address(address)
+            except ValueError as exc:
+                result.configure(text="配对地址错误：" + str(exc)); return
+            pair_button.configure(state="disabled")
+            result.configure(text="正在发送配对请求…")
+            def work():
+                exit_code, output = CommandRunner(self.log).run([self.adb, "pair", canonical_pair, code], timeout=15)
+                def done():
+                    if not dialog.winfo_exists():
+                        return
+                    pair_button.configure(state="normal")
+                    if exit_code == 0:
+                        pair_code.delete(0, "end")
+                        connect_address.focus_set()
+                    result.configure(text="配对成功，请再连接调试地址。" if exit_code == 0 else "配对失败：" + (output or "请检查地址、配对码和 Wi-Fi。"))
+                self.after(0, done)
+            threading.Thread(target=work, daemon=True).start()
+        def do_connect():
+            address = connect_address.get().strip()
+            if ":" not in address:
+                result.configure(text="请填写无线调试页上的 IP 地址和端口")
+                return
+            if address:
+                try:
+                    _host, _port, canonical = self.parse_adb_address(address)
+                except ValueError as exc:
+                    result.configure(text="地址格式错误：" + str(exc)); return
+                pair_connect_button.configure(state="disabled")
+                result.configure(text=f"正在验证 {canonical} 的 TCP/ADB 连接…")
+                def complete(success, device, output, _port_open, reason):
+                    if not dialog.winfo_exists():
+                        return
+                    pair_connect_button.configure(state="normal")
+                    if success:
+                        self.remember_pairing(pair_address.get().strip(), canonical)
+                        self.preferred_serial = device.serial
+                        result.configure(text=f"已连接 {device.serial}（ADB/device），可以拔掉 USB。")
+                        self.set_network_hint(f"无线已确认：{device.serial}（ADB/device）。现在可以拔掉 USB。", "ok")
+                        self.refresh_devices()
+                    else:
+                        result.configure(text="连接失败：" + (reason or output or "请检查调试地址。"))
+                threading.Thread(target=lambda: self._connect_endpoint_callback(
+                    canonical, CONNECTION_PAIRING, complete), daemon=True).start()
+        buttons = ttk.Frame(body, style="Card.TFrame"); buttons.pack(fill="x", pady=(8, 0))
+        pair_button = ttk.Button(buttons, text="使用配对码", command=do_pair)
+        pair_button.pack(side="left")
+        pair_connect_button = ttk.Button(buttons, text="连接调试地址", style="Primary.TButton", command=do_connect)
+        pair_connect_button.pack(side="left", padx=8)
+        ttk.Button(buttons, text="选择二维码图片…", command=lambda: self.scan_qr_image(result, pair_address, pair_code)).pack(side="left")
+        ttk.Button(buttons, text="关闭", command=dialog.destroy).pack(side="right")
+
+    def scan_qr_image(self, result_label, address_entry, code_entry):
+        path = filedialog.askopenfilename(title="选择无线调试二维码截图", filetypes=[("图片", "*.png;*.jpg;*.jpeg;*.bmp"), ("所有文件", "*.*")])
+        if not path:
+            return
+        try:
+            import cv2
+            import numpy as np
+            image = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if image is None:
+                raise ValueError("无法读取图片")
+            data, _, _ = cv2.QRCodeDetector().detectAndDecode(image)
+            if data:
+                parsed_address, parsed_code = self.parse_pairing_qr(data)
+                if parsed_address:
+                    address_entry.delete(0, "end")
+                    address_entry.insert(0, parsed_address)
+                if parsed_code:
+                    code_entry.delete(0, "end")
+                    code_entry.insert(0, parsed_code)
+                result_label.configure(text="已识别二维码，地址/配对码已自动填充，请核对后点击配对。" if parsed_address or parsed_code else "已读取二维码，但格式未包含可用的 ADB 地址或配对码。")
+                self.log("已读取二维码图片")
+            else:
+                result_label.configure(text="未识别到二维码。请改用 6 位配对码，或安装 opencv-python 后重试。")
+        except ImportError:
+            result_label.configure(text="当前未安装二维码识别组件。请使用 6 位配对码，或执行 pip install opencv-python。")
+        except Exception as exc:
+            result_label.configure(text="二维码读取失败: " + str(exc))
+
+    @staticmethod
+    def parse_pairing_qr(data):
+        address = ""
+        code = ""
+        address_match = re.search(r"(?:adb|address|host)[:=][/\\/]*([0-9]{1,3}(?:\.[0-9]{1,3}){3}:[0-9]{2,5})", data, re.I)
+        if address_match:
+            address = address_match.group(1)
+        code_match = re.search(r"(?:code|pairing[-_ ]?code|password|pin)[:=]([0-9]{6})", data, re.I)
+        if code_match:
+            code = code_match.group(1)
+        if not address:
+            plain_address = re.search(r"([0-9]{1,3}(?:\.[0-9]{1,3}){3}:[0-9]{2,5})", data)
+            address = plain_address.group(1) if plain_address else ""
+        if not code:
+            plain_code = re.search(r"(?<![0-9])[0-9]{6}(?![0-9])", data)
+            code = plain_code.group(0) if plain_code else ""
+        return address, code
+
+    def scan_mdns(self):
+        if "mdns" in self.busy:
+            return
+        self.status.configure(text="正在扫描局域网 mDNS…")
+        self.set_action_busy("mdns", True)
+        threading.Thread(target=self._scan_mdns, daemon=True).start()
+
+    def _scan_mdns(self):
+        found = self.discover_mdns_addresses()
+        self.after(0, lambda: self.show_mdns_results(sorted(found)))
+
+    def discover_mdns_addresses(self):
+        # ADB resolves service records and retains the correct port per device.
+        code, output = CommandRunner(self.log).run([self.adb, "mdns", "services"], timeout=6)
+        addresses = set()
+        if code == 0:
+            for line in output.splitlines():
+                parts = line.split()
+                if len(parts) >= 3 and parts[1].rstrip(".") == "_adb-tls-connect._tcp":
+                    try:
+                        addresses.add(self.parse_adb_address(parts[2])[2])
+                    except ValueError:
+                        continue
+        return addresses
+
+    def show_mdns_results(self, addresses):
+        if not addresses:
+            self.set_action_busy("mdns", False)
+            self.status.configure(text="未发现 mDNS 设备")
+            self.log("mDNS 未发现 _adb-tls-connect 设备；Android 11 请先完成无线调试配对。")
+            return
+        self.status.configure(text=f"发现 {len(addresses)} 个 mDNS 地址，正在验证…")
+        self.log("mDNS 地址: " + ", ".join(addresses))
+        threading.Thread(target=self._connect_mdns_addresses, args=(addresses,), daemon=True).start()
+
+    def _connect_mdns_addresses(self, addresses):
+        successful = []
+        for address in addresses:
+            result = self.connect_adb_endpoint(address, CONNECTION_MDNS)
+            if result[0]:
+                successful.append(result[1].serial)
+            else:
+                self.log(f"mDNS 地址 {address} 未确认成功: {result[4] or result[2] or 'ADB 未进入 device 状态'}")
+        def finish():
+            self.set_action_busy("mdns", False)
+            if successful:
+                self.preferred_serial = successful[0]
+                self.set_network_hint(f"mDNS 无线已确认：{successful[0]}（ADB/device）。现在可以拔掉 USB。", "ok")
+            self.refresh_devices()
+        self.after(0, finish)
+
+    @staticmethod
+    def parse_adb_address(address, default_port=5555):
+        """Return (host, port, canonical address) for an ADB endpoint."""
+        raw = str(address or "").strip()
+        if not raw:
+            raise ValueError("地址不能为空")
+        if raw.startswith("["):
+            match = re.fullmatch(r"\[([^\]]+)\](?::([0-9]+))?", raw)
+            if not match:
+                raise ValueError("IPv6 地址请使用 [地址]:端口 格式")
+            host = str(ipaddress.IPv6Address(match[1]))
+            port_text = match[2] or str(default_port)
+        else:
+            host, sep, port_text = raw.partition(":")
+            if not sep:
+                port_text = str(default_port)
+            if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", host):
+                raise ValueError("IP/主机名格式错误")
+            if re.fullmatch(r"[\d.]+", host):
+                try:
+                    ipaddress.IPv4Address(host)
+                except ValueError:
+                    raise ValueError("IPv4 地址格式错误") from None
+        if not re.fullmatch(r"[0-9]{1,5}", port_text):
+            raise ValueError("端口必须是数字")
+        port = int(port_text)
+        if not 1 <= port <= 65535:
+            raise ValueError("端口范围必须是 1-65535")
+        return host, port, f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+    split_address = parse_adb_address
+
+    def wait_for_adb_device(self, address, timeout=4.0):
+        """Wait until ADB reports an endpoint and return its parsed Device."""
+        deadline = time.monotonic() + timeout
+        runner = CommandRunner(self.log)
+        device = None
+        while time.monotonic() < deadline:
+            _code, listed = runner.run([self.adb, "devices", "-l"], timeout=5)
+            device = next((item for item in self.parse_adb_devices(listed, self.connection_sources)
+                           if item.serial == address), None)
+            if device and device.state == "device":
+                return device
+            time.sleep(0.35)
+        return device
+
+    def connect_adb_endpoint(self, address, source=CONNECTION_TCPIP, check_port=True):
+        """Connect and verify one endpoint in a worker thread.
+
+        Returns ``(success, Device|None, output, port_open, reason)``.  Keeping
+        this protocol in one place makes manual TCP/IP, pairing and mDNS use
+        identical success criteria: the endpoint must appear as ``device`` in
+        ``adb devices``.
+        """
+        try:
+            host, port, canonical = self.parse_adb_address(address)
+        except ValueError as exc:
+            return False, None, "", False, str(exc)
+        port_open = self.tcp_port_open(host, port, timeout=1.2) if check_port else True
+        if not port_open:
+            return False, None, "", False, f"{canonical} 不可达"
+        code, output = CommandRunner(self.log).run([self.adb, "connect", canonical], timeout=10)
+        device = self.wait_for_adb_device(canonical, timeout=4.0)
+        if device and device.state == "device":
+            self.connection_sources[canonical] = source
+            device.connection = source
+            self.remember_connection(device, source)
+            return True, device, output, True, ""
+        if device:
+            return False, device, output, True, f"ADB 状态为 {device.state}，需要 device 授权"
+        if code != 0 or not output:
+            return False, None, output, True, output or f"ADB connect 返回码 {code}"
+        return False, None, output, True, "ADB 返回成功，但设备未出现在 device 列表"
+
+    def connect_wireless(self, initial_address=None):
+        recent = self.config_data.get("last_wireless_address")
+        initial_address = initial_address or recent or ""
+        dialog = self.new_dialog("connect")
+        if dialog is None:
+            return
+        dialog.title("无线连接"); dialog.resizable(False, False); dialog.transient(self)
+        body = ttk.Frame(dialog, padding=18); body.pack(fill="both", expand=True)
+        ttk.Label(body, text="手动连接 Wi-Fi 设备", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(body, text="填写手机的 IP 地址和 ADB 调试端口。\n请以手机“无线调试”页面显示的地址和端口为准。", style="Sub.TLabel").pack(anchor="w", pady=(4, 12))
+        form = ttk.Frame(body, style="Card.TFrame"); form.pack(fill="x")
+        ttk.Label(form, text="手机 IP:端口").grid(row=0, column=0, padx=8, pady=10, sticky="w")
+        entry = ttk.Entry(form, width=28); entry.insert(0, initial_address); entry.grid(row=0, column=1, padx=8, pady=10)
+        result = ttk.Label(body, text="", style="Sub.TLabel", wraplength=self.px(380)); result.pack(anchor="w", pady=(10, 4))
+        buttons = ttk.Frame(body, style="Card.TFrame"); buttons.pack(fill="x", pady=(8, 0))
+        connect_button = ttk.Button(buttons, text="连接", style="Primary.TButton"); connect_button.pack(side="left")
+        ttk.Button(buttons, text="取消", command=dialog.destroy).pack(side="right")
+
+        def complete(success, device, output, _port_open, reason):
+            if not dialog.winfo_exists(): return
+            connect_button.configure(state="normal")
+            if success:
+                result.configure(text=f"连接成功：{device.serial}（ADB/device）。")
+                self.preferred_serial = device.serial
+                self.config_data["last_wireless_address"] = device.serial
+                self.set_network_hint(f"无线已确认：{device.serial}（ADB/device）。现在可以拔掉 USB。", "ok")
+                self.refresh_devices()
+            else:
+                detail = reason or output or "请检查 IP、端口、配对状态和防火墙。"
+                result.configure(text="连接失败：" + detail)
+                self.set_network_hint("无线失败：网络不可达或 ADB 未授权；拔 USB 前请保持 USB 投屏。", "error")
+
+        def go():
+            raw = entry.get().strip()
+            try:
+                _host, _port, canonical = self.parse_adb_address(raw)
+            except ValueError as exc:
+                result.configure(text="地址格式错误：" + str(exc)); return
+            connect_button.configure(state="disabled")
+            result.configure(text=f"正在测试 {canonical} 的 TCP/ADB 连接…")
+            threading.Thread(target=lambda: self._connect_endpoint_callback(
+                canonical, CONNECTION_TCPIP, complete), daemon=True).start()
+
+        connect_button.configure(command=go)
+
+    def _connect_endpoint_callback(self, address, source, callback):
+        result = self.connect_adb_endpoint(address, source)
+        self.after(0, lambda: callback(*result))
+
+    def reconnect_recent_wireless(self):
+        if self.network_probe_in_progress:
+            return
+        self.network_probe_in_progress = True
+        self.set_action_busy("wireless_reconnect", True, "正在分析网络并重连无线设备…")
+        threading.Thread(target=self._reconnect_recent_wireless, daemon=True).start()
+
+    def _reconnect_recent_wireless(self):
+        candidates = [(address, CONNECTION_MDNS) for address in self.discover_mdns_addresses()]
+        for item in self.config_data.get("recent_wireless", []):
+            if isinstance(item, dict) and item.get("address"):
+                candidates.append((item["address"], item.get("source", CONNECTION_TCPIP)))
+        for item in self.config_data.get("paired_wireless", []):
+            if isinstance(item, dict) and item.get("connect_address"):
+                candidates.append((item["connect_address"], CONNECTION_PAIRING))
+        seen = set()
+        candidates = [(address, source) for address, source in candidates
+                      if address not in seen and not seen.add(address)]
+        if not candidates:
+            self.after(0, lambda: self.finish_reconnect(None, "没有已记录的无线设备；普通路由器请先完成 Android 11+ 配对后使用 mDNS。"))
+            return
+        failures = []
+        for address, source in candidates:
+            result = self.connect_adb_endpoint(address, source)
+            if result[0]:
+                self.after(0, lambda result=result: self.finish_reconnect(result[1], ""))
+                return
+            failures.append(f"{address}: {result[4] or result[2] or '未进入 device'}")
+        self.after(0, lambda: self.finish_reconnect(None, "；".join(failures[:3])))
+
+    def finish_reconnect(self, device, detail):
+        self.network_probe_in_progress = False
+        self.set_action_busy("wireless_reconnect", False)
+        if device:
+            self.preferred_serial = device.serial
+            self.set_network_hint(f"无线已重连：{device.serial}（ADB/device）。现在可以拔掉 USB。", "ok")
+            self.status.configure(text="无线重连成功：" + device.serial)
+            self.refresh_devices()
+            return
+        self.set_network_hint("未能重连。请确认两台设备处于同一 Wi-Fi，并检查无线调试端口。", "warning")
+        self.status.configure(text="无线重连失败：" + (detail or "没有可达的 ADB 设备"))
+        self.log("无线重连失败：" + (detail or "没有可达的 ADB 设备"))
+
+    def test_wireless_connection(self, initial_address=None):
+        selected = self.selected_device_silent()
+        if not initial_address:
+            if selected and selected.transport == "Wi-Fi":
+                initial_address = selected.serial
+            else:
+                initial_address = self.config_data.get("last_wireless_address", "")
+        dialog = self.new_dialog("wireless_test")
+        if dialog is None:
+            return
+        dialog.title("测试无线连接"); dialog.resizable(False, False); dialog.transient(self)
+        body = ttk.Frame(dialog, padding=18); body.pack(fill="both", expand=True)
+        ttk.Label(body, text="测试无线连接", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(body, text="按输入的端口测试并尝试连接手机，省略端口时使用 5555。", style="Sub.TLabel", wraplength=self.px(430)).pack(anchor="w", pady=(4, 12))
+        form = ttk.Frame(body, style="Card.TFrame"); form.pack(fill="x")
+        ttk.Label(form, text="手机 IP（可带端口）").grid(row=0, column=0, padx=8, pady=10, sticky="w")
+        entry = ttk.Entry(form, width=28); entry.insert(0, initial_address); entry.grid(row=0, column=1, padx=8, pady=10)
+        phone_value = ttk.Label(form, text="—", width=28); phone_value.grid(row=1, column=1, padx=8, pady=5, sticky="w")
+        tcp_value = ttk.Label(form, text="—", width=28); tcp_value.grid(row=2, column=1, padx=8, pady=5, sticky="w")
+        adb_value = ttk.Label(form, text="—", width=28); adb_value.grid(row=3, column=1, padx=8, pady=5, sticky="w")
+        ttk.Label(form, text="手机 IP").grid(row=1, column=0, padx=8, pady=5, sticky="w")
+        ttk.Label(form, text="调试端口").grid(row=2, column=0, padx=8, pady=5, sticky="w")
+        ttk.Label(form, text="ADB 连接").grid(row=3, column=0, padx=8, pady=5, sticky="w")
+        result_label = ttk.Label(body, text="", style="Sub.TLabel", wraplength=self.px(430)); result_label.pack(anchor="w", pady=(12, 4))
+        buttons = ttk.Frame(body, style="Card.TFrame"); buttons.pack(fill="x", pady=(8, 0))
+        test_button = ttk.Button(buttons, text="开始测试", style="Primary.TButton"); test_button.pack(side="left")
+        ttk.Button(buttons, text="关闭", command=dialog.destroy).pack(side="right")
+
+        def complete(result):
+            if not dialog.winfo_exists(): return
+            test_button.configure(state="normal")
+            phone_value.configure(text=result.phone_ip or "未知")
+            tcp_value.configure(text="可达" if result.port_open else "不可达")
+            adb_value.configure(text="已连接（device）" if result.adb_connected else "未连接")
+            if result.adb_connected:
+                result_label.configure(text=f"测试通过：{result.address}")
+                self.set_network_hint(f"无线已确认：{result.address}（ADB/device）。现在可以拔掉 USB。", "ok")
+                self.refresh_devices()
+            elif not result.port_open:
+                result_label.configure(text=f"网络不可达：{result.address} 的调试端口不可达。")
+                self.set_network_hint(f"无线失败：{result.address} 的调试端口不可达。", "error")
+            else:
+                result_label.configure(text="TCP 可达，但 ADB 未连接成功：" + (result.adb_output or "请确认无线调试已配对/授权。"))
+                self.set_network_hint("无线失败：TCP 可达但 ADB 未授权；拔 USB 前请保持 USB 投屏。", "error")
+
+        def go():
+            raw = entry.get().strip()
+            try:
+                host, _port, _canonical = self.parse_adb_address(raw)
+            except ValueError as exc:
+                result_label.configure(text="地址格式错误：" + str(exc)); return
+            address = _canonical
+            test_button.configure(state="disabled")
+            result_label.configure(text=f"正在检查 {address}…")
+            threading.Thread(target=lambda: self._run_wireless_test(address, complete), daemon=True).start()
+
+        test_button.configure(command=go)
+
+    def _run_wireless_test(self, address, callback):
+        host, _, canonical = self.parse_adb_address(address)
+        success, _, output, port_open, reason = self.connect_adb_endpoint(canonical)
+        result = WirelessTestResult(canonical, host, port_open, success, reason or output)
+        self.after(0, lambda: callback(result))
+
+    def switch_usb_to_wireless(self):
+        device = self.selected_device()
+        if not device:
+            return
+        if device.state != "device":
+            self.status.configure(text="无法切换无线：请先在手机上允许 USB 调试。当前状态：" + device.state)
+            return
+        if device.transport == "Wi-Fi":
+            self.status.configure(text="当前设备已经是无线 ADB 连接")
+            return
+
+        if "wireless_switch" in self.busy:
+            return
+        if not messagebox.askokcancel(APP_NAME, "此操作将让手机在局域网开放 ADB 端口 5555。请只在可信 Wi-Fi 下使用，并保持 USB 连接直到无线连接成功。"):
+            return
+        self.set_action_busy("wireless_switch", True, "正在读取手机 Wi-Fi 地址…")
+        threading.Thread(target=self._switch_usb_to_wireless, args=(device,), daemon=True).start()
+
+    @staticmethod
+    def wifi_addresses(output):
+        addresses = []
+        for line in output.splitlines():
+            match = re.search(r"\b(?:wlan|wifi|swlan|eth)\d+\b.*?\b(?:src|inet)\s+([\d.]+)", line)
+            if not match:
+                continue
+            try:
+                ip = ipaddress.IPv4Address(match[1])
+            except ValueError:
+                continue
+            if ip.is_private and not (ip.is_link_local or ip.is_loopback or ip.is_unspecified):
+                addresses.append(str(ip))
+        return list(dict.fromkeys(addresses))
+
+    def _switch_usb_to_wireless(self, device):
+        runner = CommandRunner(self.log)
+        prefix = [self.adb, "-s", device.serial]
+        _, routes = runner.run(prefix + ["shell", "ip", "route"])
+        _, interfaces = runner.run(prefix + ["shell", "ip", "-o", "-4", "addr", "show"])
+        addresses = self.wifi_addresses(routes + "\n" + interfaces)
+        reason = "请让手机和电脑连接同一 Wi-Fi 后重试。"
+        if addresses:
+            code, _ = runner.run(prefix + ["tcpip", "5555"])
+            reason = "手机拒绝切换，请检查 USB 调试授权。"
+            if not code:
+                time.sleep(1.5)
+                for ip in addresses:
+                    success, connected, _, _, reason = self.connect_adb_endpoint(ip + ":5555", CONNECTION_USB_TCPIP)
+                    if success:
+                        self.after(0, lambda serial=connected.serial: self.finish_wireless_switch(serial))
+                        return
+        def failed():
+            self.set_action_busy("wireless_switch", False, "USB 转无线未成功")
+            self.set_network_hint(reason + " 请保持 USB 连接。", "warning")
+        self.after(0, failed)
+
+    @staticmethod
+    def tcp_port_open(host, port, timeout=0.7):
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except OSError:
+            return False
+
+    @staticmethod
+    def parse_windows_network_adapters(text):
+        """Return useful IPv4 adapters while keeping virtual/VPN adapters visible."""
+        adapters = []
+        current = None
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not raw_line[:1].isspace() and line.endswith((":","：")) and not line.startswith(("IPv4", "IPv6", "Connection-specific", "Subnet", "Default Gateway", "Media")):
+                if current:
+                    adapters.append(current)
+                current = {"name": line[:-1], "ipv4": [], "gateways": []}
+                continue
+            if not current:
+                continue
+            if "IPv4" in line or "IP Address" in line:
+                current["ipv4"].extend(MirrorDesk.extract_ipv4(line))
+            elif "Default Gateway" in line or "默认网关" in line:
+                current["gateways"].extend(MirrorDesk.extract_ipv4(line))
+        if current:
+            adapters.append(current)
+        for adapter in adapters:
+            adapter["ipv4"] = list(dict.fromkeys(adapter["ipv4"]))
+            adapter["gateways"] = list(dict.fromkeys(adapter["gateways"]))
+            name = adapter["name"].lower()
+            adapter["vpn_like"] = any(token in name for token in ("vpn", "tap", "tun", "wintun", "wireguard", "tailscale", "zerotier"))
+        return [adapter for adapter in adapters if adapter["ipv4"] or adapter["gateways"]]
+
+    def collect_network_report(self):
+        try:
+            result = subprocess.run(["ipconfig", "/all"], capture_output=True, text=True,
+                                    encoding="mbcs", errors="replace", timeout=8,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            raw = result.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            raw = ""
+        adapters = self.parse_windows_network_adapters(raw)
+        local_ips = [ip for adapter in adapters for ip in adapter["ipv4"]]
+        gateways = [ip for adapter in adapters for ip in adapter["gateways"]]
+        vpn_adapters = [adapter["name"] for adapter in adapters if adapter["vpn_like"]]
+        return {"adapters": adapters, "local_ips": list(dict.fromkeys(local_ips)),
+                "gateways": list(dict.fromkeys(gateways)), "vpn_adapters": vpn_adapters}
+
+    def open_network_diagnostics(self):
+        if self.network_probe_in_progress and "network" not in self.dialogs:
+            return
+        dialog = self.new_dialog("network")
+        if dialog is None:
+            return
+        self.network_probe_in_progress = True
+        self.set_action_busy("network_probe", True, "正在检测本机网络环境…")
+        dialog.title("无线网络诊断")
+        dialog.transient(self)
+        self.center_window(dialog, 660, 440)
+        body = ttk.Frame(dialog, padding=16)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="无线网络诊断", style="Section.TLabel").pack(anchor="w")
+        hint = ttk.Label(body, text="正在读取网卡、网关和 VPN 线索…", style="Sub.TLabel", wraplength=self.px(610), justify="left")
+        hint.pack(anchor="w", pady=(5, 10))
+        output = tk.Text(body, bg="#101820", fg="#d7e8f5", font=("Consolas", 9), state="disabled", wrap="word")
+        output.pack(fill="both", expand=True)
+        ttk.Button(body, text="关闭", command=dialog.destroy).pack(anchor="e", pady=(8, 0))
+        def work():
+            report = self.collect_network_report()
+            def done():
+                self.network_probe_in_progress = False
+                self.set_action_busy("network_probe", False)
+                if not dialog.winfo_exists():
+                    return
+                mode = "已读取网络信息" if report["local_ips"] else "未找到可用的局域网地址"
+                hint.configure(text=mode + "。" + ("发现 VPN/虚拟网卡，连接异常时可临时关闭后重试。" if report["vpn_adapters"] else ""))
+                lines = ["网络模式: " + mode,
+                         "本机 IPv4: " + (", ".join(report["local_ips"]) or "未发现"),
+                         "网关: " + (", ".join(report["gateways"]) or "未发现"),
+                         "VPN/虚拟网卡: " + (", ".join(report["vpn_adapters"]) or "未发现"), "", "适配器:"]
+                for adapter in report["adapters"]:
+                    lines.append(f"- {adapter['name']}: IP={','.join(adapter['ipv4']) or '-'} 网关={','.join(adapter['gateways']) or '-'}")
+                output.configure(state="normal"); output.insert("1.0", "\n".join(lines)); output.configure(state="disabled")
+                self.log("网络诊断：" + mode + "；网关=" + (", ".join(report["gateways"]) or "未发现"))
+            self.after(0, done)
+        threading.Thread(target=work, daemon=True).start()
+
+    @staticmethod
+    def extract_ipv4(text):
+        found = []
+        pattern = r"(?<![\d.])(?:10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[0-1])(?:\.\d{1,3}){2}|192\.168(?:\.\d{1,3}){2})(?![\d.])"
+        for ip in re.findall(pattern, text):
+            if ip not in found and not ip.endswith(".0"):
+                found.append(ip)
+        return found
+
+    def finish_wireless_switch(self, serial, source=CONNECTION_USB_TCPIP):
+        self.set_action_busy("wireless_switch", False)
+        self.connection_sources[serial] = source
+        device = next((item for item in self.devices if item.serial == serial), None)
+        if device:
+            device.connection = source
+            self.remember_connection(device, source)
+        else:
+            self.config_data["last_wireless_address"] = serial
+            self.save_config()
+        self.log("无线连接成功（已在 ADB/device 列表确认）: " + serial)
+        self.preferred_serial = serial
+        self.refresh_devices()
+        self.status.configure(text="无线连接成功，可以拔掉 USB")
+        self.set_network_hint(f"无线已就绪：{serial}（ADB/device）。现在可以拔掉 USB。", "ok")
+
+    def build_command(self, device, recording=None):
+        input_mode = "uhid" if self.control_mode.get().startswith("HID") else "sdk"
+        command = [self.scrcpy, "--serial", device.serial]
+        if not recording:
+            if input_mode == "sdk" and self.prefer_text.get():
+                command.append("--prefer-text")
+            command += ["--window-title", f"MirrorDesk · {device.model or device.serial}",
+                        "--push-target=/sdcard/Download/",
+                        f"--keyboard={input_mode}", f"--mouse={input_mode}"]
+        if self.preset.get().startswith("流畅"):
+            command += ["--max-size", "1280", "--max-fps", "30", "--video-bit-rate", "4M"]
+        elif self.preset.get().startswith("低延迟"):
+            command += ["--max-size", "1280", "--max-fps", "60", "--video-bit-rate", "5M"]
+        elif self.preset.get().startswith("均衡"):
+            command += ["--max-size", "1920", "--max-fps", "60", "--video-bit-rate", "8M"]
+        else:
+            command += ["--max-fps", "60"]
+        # The independently switchable player owns audio, never the video window.
+        if not recording or not recording.include_audio:
+            command.append("--no-audio")
+        if not recording and self.screen_off.get(): command.append("--turn-screen-off")
+        if not recording and self.fullscreen.get(): command.append("--fullscreen")
+        if recording:
+            # Record without playback/control so the container can finish
+            # independently and audio timestamp issues cannot corrupt video.
+            command += ["--record", recording.path, "--record-format", recording.format,
+                        "--no-playback", "--no-window", "--no-control"]
+            if recording.duration:
+                command += ["--time-limit", str(recording.duration)]
+        return command
+
+    def sync_options(self, device):
+        serial = device.serial if device else None
+        if serial == self.option_serial:
+            return
+        if self.option_serial is not None:
+            self.audio_enabled[self.option_serial] = self.audio.get()
+            self.fullscreen_enabled[self.option_serial] = self.fullscreen.get()
+            self.panel_off[self.option_serial] = self.screen_off.get()
+        elif serial is not None:
+            self.audio_enabled.setdefault(serial, self.audio.get())
+            self.fullscreen_enabled.setdefault(serial, self.fullscreen.get())
+            self.panel_off.setdefault(serial, self.screen_off.get())
+        self.option_serial = serial
+        self.projection_keys.sync()
+        self.audio.set(self.audio_enabled.get(serial, False))
+        self.fullscreen.set(self.fullscreen_enabled.get(serial, False))
+        self.screen_off.set(self.panel_off.get(serial, False))
+
+    def screen_changed(self):
+        device = self.selected_device_silent()
+        off = self.screen_off.get()
+        if device:
+            self.panel_off[device.serial] = off
+        if not device or not self.running(self.processes, device.serial):
+            self.status.configure(text="开始投屏时将关闭手机屏幕" if off else "开始投屏时保持手机亮屏")
+            return
+        serial = device.serial
+        process = self.processes[serial]
+        token = object()
+        self.panel_requests[serial] = (token, off)
+        self.status.configure(text="正在关闭手机屏幕…" if off else "正在点亮手机屏幕…")
+
+        def apply(attempts=40):
+            if self.panel_requests.get(serial) != (token, off) or self.processes.get(serial) is not process:
+                return
+            if not mirror_window.set_screen_off(process, off):
+                if attempts and process.poll() is None:
+                    self.after(150, lambda: apply(attempts-1))
+                    return
+                self.panel_requests.pop(serial, None)
+                self.panel_off[serial] = not off
+                if self.option_serial == serial:
+                    self.screen_off.set(not off)
+                    self.status.configure(text="投屏窗口未就绪，请稍后重试")
+                return
+            self.after(3000, check)
+
+        def check():
+            if self.panel_requests.get(serial) == (token, off):
+                self.panel_requests.pop(serial)
+                if self.option_serial == serial:
+                    self.status.configure(text="未收到手机屏幕状态确认，请检查运行日志")
+        apply()
+
+    def panel_confirmed(self, serial, process, off):
+        if self.processes.get(serial) is not process:
+            return
+        pending = self.panel_requests.get(serial)
+        if pending and pending[1] != off:
+            return
+        self.panel_requests.pop(serial, None)
+        self.panel_off[serial] = off
+        if self.option_serial == serial:
+            self.screen_off.set(off)
+            self.status.configure(text="手机已息屏，投屏继续" if off else "手机已亮屏")
+
+    def audio_changed(self):
+        device = self.selected_device_silent()
+        enabled = self.audio.get()
+        if device:
+            self.audio_enabled[device.serial] = enabled
+        if not device or not self.running(self.processes, device.serial):
+            self.status.configure(text="开始投屏后声音将由电脑播放" if enabled else "投屏声音保留在手机上")
+        elif enabled:
+            self.queue_audio(device.serial)
+        else:
+            self.stop_audio(device.serial)
+            self.status.configure(text="已关闭声音转发")
+
+    def queue_audio(self, serial):
+        # Both scrcpy instances initialize ADB tunnels. Starting them together
+        # may cross the video/audio handshakes. Wait for the first video frame.
+        video = self.processes[serial]
+        request = object()
+        self.audio_pending[serial] = request
+        self.audio_enabled[serial] = True
+        self.status.configure(text="等待投屏画面就绪，随后开启声音…")
+
+        def ready(remaining=70):
+            if self.audio_pending.get(serial) is not request:
+                return
+            if self.processes.get(serial) is not video or video.poll() is not None:
+                self.audio_pending.pop(serial, None)
+                return
+            if os.name == "nt" and not mirror_window.find_window(video):
+                if remaining:
+                    self.after(180, lambda: ready(remaining - 1))
+                else:
+                    self.audio_pending.pop(serial, None)
+                    self.audio_failed(serial, "投屏窗口未就绪，请在画面出现后重新开启声音")
+                return
+            self.audio_pending.pop(serial, None)
+            self.start_audio(serial)
+        ready()
+
+    def start_audio(self, serial, codec="opus"):
+        if self.running(self.audio_processes, serial) or not self.running(self.processes, serial):
+            return
+        command = [self.scrcpy, "--serial", serial, "--no-window", "--no-video",
+                   "--no-control", "--require-audio", "--audio-source=output",
+                   "--audio-buffer=100", f"--audio-codec={codec}"]
+        try:
+            self.audio_processes[serial] = self.launch_scrcpy(command, serial, "声音")
+        except OSError as exc:
+            self.log(f"启动声音失败：{exc}")
+            self.audio_failed(serial, "无法启动声音转发，请检查工具路径")
+            return
+        self.audio_enabled[serial] = True
+        self.status.configure(text="正在开启声音转发…" if codec == "opus" else "正在以 AAC 重试声音转发…")
+        player = self.audio_processes[serial]
+        def check():
+            if self.audio_processes.get(serial) is player and player.poll() is None:
+                self.log(f"声音转发进程运行中 · {codec}")
+                if self.option_serial == serial:
+                    self.status.configure(text="声音转发已开启 · 电脑播放")
+        self.after(3500, check)
+
+    def stop_audio(self, serial):
+        self.audio_pending.pop(serial, None)
+        player = self.audio_processes.pop(serial, None)
+        if player is not None and player.poll() is None:
+            try:
+                player.terminate()
+            except OSError as exc:
+                self.log(f"关闭声音转发失败：{exc}")
+
+    def audio_failed(self, serial, message):
+        self.audio_enabled[serial] = False
+        if self.option_serial == serial:
+            self.audio.set(False)
+            self.status.configure(text=message)
+        self.log(message)
+
+    def audio_exited(self, serial, player, code):
+        if self.audio_processes.get(serial) is not player:
+            return
+        del self.audio_processes[serial]
+        if self.closing or not self.running(self.processes, serial) or not self.audio_enabled.get(serial):
+            return
+        if code and "--audio-codec=opus" in player.args:
+            self.start_audio(serial, "aac")
+            return
+        self.audio_failed(serial, "未能转发声音，请解锁手机后重试并查看运行日志")
+
+    def fullscreen_changed(self):
+        device = self.selected_device_silent()
+        target = self.fullscreen.get()
+        if device:
+            self.fullscreen_enabled[device.serial] = target
+        if not device or not self.running(self.processes, device.serial):
+            self.status.configure(text="下次投屏将全屏显示，按 Esc 退出" if target else "下次投屏将以窗口显示")
+            return
+        serial = device.serial
+        process = self.processes[serial]
+        request = object()
+        if self.projection_keys.page and self.projection_keys.page.video.process is process:
+            self.projection_keys.leave()
+        self.fullscreen_requests[serial] = request
+        self.status.configure(text="正在切换投屏窗口…")
+
+        def apply(remaining=15, sent=False):
+            if self.fullscreen_requests.get(serial) is not request:
+                return
+            if self.processes.get(serial) is not process or process.poll() is not None:
+                self.fullscreen_requests.pop(serial, None)
+                return
+            if not sent:
+                sent = mirror_window.set_fullscreen(process, target)
+            state = mirror_window.fullscreen_state(mirror_window.find_window(process))
+            if state != target and remaining:
+                self.after(180, lambda: apply(remaining - 1, sent))
+                return
+            self.fullscreen_requests.pop(serial, None)
+            self.fullscreen_enabled[serial] = state if state is not None else not target
+            if self.option_serial == serial:
+                self.fullscreen.set(self.fullscreen_enabled[serial])
+                message = "已全屏投屏，按 Esc 或 F11 退出" if target else "已恢复窗口投屏"
+                self.status.configure(text=message if state == target else "请点击手机画面并按 F11 切换全屏")
+        apply()
+
+    def sync_fullscreen(self):
+        if self.closing:
+            return
+        for key, video in self.processes.items():
+            self.remember_video(key, video)
+        serial = self.option_serial
+        if serial not in self.fullscreen_requests and self.running(self.processes, serial):
+            state = mirror_window.fullscreen_state(mirror_window.find_window(self.processes[serial]))
+            if state is not None and self.fullscreen.get() != state:
+                self.fullscreen_enabled[serial] = state
+                self.fullscreen.set(state)
+        self.after(700, self.sync_fullscreen)
+
+    def save_positions(self, immediate=False):
+        if self.position_save:
+            self.after_cancel(self.position_save)
+        self.position_save = None
+        if immediate:
+            self.save_config()
+        else:
+            self.position_save = self.after(900, lambda: self.save_positions(True))
+
+    def remember_video(self, serial, process, retry=0):
+        if (os.name != "nt" or not isinstance(process.pid, int) or self.processes.get(serial) is not process
+                or process.poll() is not None):
+            return
+        hwnd = mirror_window.find_window(process)
+        pos = mirror_window.normal_position(hwnd)
+        if pos is None:
+            if retry and not self.closing:
+                self.after(125, lambda: self.remember_video(serial, process, retry-1))
+            return
+        saved = self.config_data["video_positions"]
+        if getattr(process, "_position_ready", False) is not True:
+            process._position_ready = True
+            if mirror_window.restore_position(hwnd, saved.get(serial)):
+                return
+        if saved.get(serial) != pos:
+            saved[serial] = pos
+            self.save_positions()
+
+    def start_mirror(self):
+        device = self.selected_device()
+        if not device: return
+        if device.state != "device":
+            self.status.configure(text="无法投屏：设备尚未完成 ADB 授权。当前状态：" + device.state)
+            return
+        if device.serial in self.processes and self.processes[device.serial].poll() is None: return
+        command = self.build_command(device)
+        self.log("启动: " + " ".join(command))
+        try:
+            self.processes[device.serial] = self.launch_scrcpy(command, device.serial)
+        except OSError as exc:
+            self.status.configure(text="无法启动投屏，请检查工具路径")
+            self.log(f"启动失败：{exc}")
+            return
+        mirror_window.watch_escape(self.processes[device.serial], self.log)
+        if not self.fullscreen.get():
+            self.remember_video(device.serial, self.processes[device.serial], retry=32)
+        self.projection_keys.sync()
+        self.status.configure(text=f"正在投屏 · {device.model or device.serial}")
+        self.stop_audio(device.serial)
+        if self.audio.get():
+            self.queue_audio(device.serial)
+        self.remember_connection(device)
+        self.update_device_row(device.serial)
+
+    def diagnose_control(self):
+        device = self.selected_device()
+        if not device:
+            return
+        self.log_separator("控制诊断")
+        self.set_action_busy("diagnostic", True, "正在执行控制诊断…")
+        def work():
+            runner = CommandRunner(self.log)
+            checks = [
+                ("Android SDK", [self.adb, "-s", device.serial, "shell", "getprop", "ro.build.version.sdk"]),
+                ("厂商", [self.adb, "-s", device.serial, "shell", "getprop", "ro.product.manufacturer"]),
+                ("USB 调试", [self.adb, "-s", device.serial, "shell", "settings", "get", "global", "adb_enabled"]),
+                ("安全调试", [self.adb, "-s", device.serial, "shell", "settings", "get", "global", "development_settings_enabled"]),
+            ]
+            for name, command in checks:
+                code, output = runner.run(command)
+                self.log(f"{name}: {output or ('命令失败，返回码=' + str(code))}")
+            self.after(0, lambda: self.set_action_busy("diagnostic", False, "控制诊断完成，请查看运行日志"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def stop_mirror(self):
+        device = self.selected_device()
+        if device and device.serial in self.processes:
+            self.remember_video(device.serial, self.processes[device.serial])
+            self.stop_audio(device.serial)
+            self.stopping.add(self.processes[device.serial])
+            mirror_window.close_video(self.processes[device.serial])
+            self.log("已停止投屏: " + device.serial)
+            self.status.configure(text="正在停止投屏会话…")
+            self.after(0, lambda: self.update_device_row(device.serial))
+
+    def stop_all_sessions(self):
+        stopped = 0
+        for serial, process in list(self.processes.items()):
+            self.stop_audio(serial)
+            if process.poll() is None:
+                self.remember_video(serial, process)
+                self.stopping.add(process)
+                mirror_window.close_video(process)
+                stopped += 1
+        for serial, process in list(self.recordings.items()):
+            if process.poll() is None:
+                self.request_recording_stop(process)
+                stopped += 1
+        if stopped:
+            self.log(f"正在停止全部会话（{stopped} 个）")
+            self.status.configure(text=f"正在停止全部会话（{stopped} 个）")
+        else:
+            self.status.configure(text="当前没有运行中的会话")
+        for device in self.devices:
+            self.update_device_row(device.serial)
+
+    def disconnect_wireless(self):
+        device = self.selected_device()
+        if not device:
+            return
+        if device.transport != "Wi-Fi":
+            self.status.configure(text="当前选中的是 USB 设备，没有 Wi-Fi ADB 连接可断开")
+            return
+        def work():
+            code, output = CommandRunner(self.log).run([self.adb, "disconnect", device.serial])
+            def done():
+                if code:
+                    self.set_network_hint("断开失败：" + (output or "ADB 命令失败"), "error")
+                else:
+                    self.refresh_devices()
+            self.after(0, done)
+        threading.Thread(target=work, daemon=True).start()
+
+    def capture_screenshot(self):
+        device = self.selected_device()
+        if not device:
+            return
+        if device.state != "device":
+            self.status.configure(text="无法截图：设备当前状态为 " + device.state)
+            return
+        if device.serial in self.screenshot_jobs:
+            self.status.configure(text="该设备正在保存截图，请稍候")
+            return
+        model = re.sub(r"[^\w-]+", "_", device.model or "").strip("_")[:64] or "Android"
+        filename = f"{model}_{datetime.now():%Y%m%d_%H%M%S}.png"
+        path = filedialog.asksaveasfilename(
+            title="保存截图", initialfile=filename, defaultextension=".png",
+            filetypes=[("PNG 图片", "*.png")], confirmoverwrite=True)
+        if not path:
+            return
+        if not path.lower().endswith(".png"):
+            path += ".png"
+            if Path(path).exists() and not messagebox.askyesno("保存截图", f"{path} 已存在，是否覆盖？"):
+                return
+        self.screenshot_jobs.add(device.serial)
+        self.set_action_busy("screenshot", True)
+        self.status.configure(text="正在保存截图…")
+        def work():
+            try:
+                result = subprocess.run([self.adb, "-s", device.serial, "exec-out", "screencap", "-p"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                if result.returncode != 0 or not result.stdout.startswith(b"\x89PNG"):
+                    reason = decode_output(result.stderr) or "未返回 PNG 数据"
+                    self.log(f"截图失败[{device.serial}]: {reason}")
+                    self.after(0, lambda: self.status.configure(text="截图失败：" + reason))
+                    return
+                Path(path).write_bytes(result.stdout)
+                self.log(f"截图已保存: {path}")
+                self.after(0, lambda: self.status.configure(text="截图已保存：" + Path(path).name))
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                error_text = str(exc)
+                self.log(f"截图失败[{device.serial}]: {error_text}")
+                self.after(0, lambda: self.status.configure(text="截图失败：" + error_text))
+            finally:
+                self.screenshot_jobs.discard(device.serial)
+                self.after(0, lambda: self.set_action_busy("screenshot", False))
+        threading.Thread(target=work, daemon=True).start()
+
+    def record_screen(self):
+        device = self.selected_device()
+        if not device:
+            return
+        if device.state != "device":
+            self.status.configure(text="无法录制：设备当前状态为 " + device.state)
+            return
+        if device.serial in self.recordings and self.recordings[device.serial].poll() is None:
+            self.status.configure(text="该设备正在录制，请先停止当前录制")
+            return
+        self.open_recording_settings(device)
+
+    def open_recording_settings(self, device):
+        default_dir = self.config_data.get("recording_directory") or str(Path.home() / "Videos" / APP_NAME)
+        default_format = self.config_data.get("recording_format", "mp4").lower()
+        if default_format not in ("mp4", "mkv"):
+            default_format = "mp4"
+        dialog = self.new_dialog(("recording", device.serial))
+        if dialog is None:
+            return
+        dialog.title("录制设置")
+        dialog.resizable(False, False)
+        dialog.transient(self)
+        body = ttk.Frame(dialog, padding=18)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="独立录制会话", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(body, text=f"设备：{device.label}", style="Sub.TLabel", wraplength=self.px(450)).pack(anchor="w", pady=(4, 12))
+        form = ttk.Frame(body, style="Card.TFrame")
+        form.pack(fill="x")
+        format_value = tk.StringVar(value=default_format.upper())
+        duration_value = tk.StringVar(value=str(self.config_data.get("recording_duration", 60)))
+        audio_value = tk.BooleanVar(value=bool(self.config_data.get("recording_audio", False)))
+        directory_value = tk.StringVar(value=default_dir)
+        filename_value = tk.StringVar()
+
+        def refresh_filename(*_args):
+            extension = format_value.get().lower()
+            safe_model = re.sub(r"[^A-Za-z0-9_-]+", "_", device.model or "android").strip("_") or "android"
+            filename_value.set(f"{safe_model}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.{extension}")
+
+        ttk.Label(form, text="格式").grid(row=0, column=0, padx=8, pady=7, sticky="w")
+        format_box = ttk.Combobox(form, textvariable=format_value, state="readonly", values=["MP4", "MKV"], width=12)
+        format_box.grid(row=0, column=1, padx=8, pady=7, sticky="w")
+        format_box.bind("<<ComboboxSelected>>", refresh_filename)
+        ttk.Label(form, text="录制时长（秒）").grid(row=1, column=0, padx=8, pady=7, sticky="w")
+        ttk.Entry(form, textvariable=duration_value, width=14).grid(row=1, column=1, padx=8, pady=7, sticky="w")
+        Switch(form, "录制设备声音", audio_value).grid(row=2, column=1, padx=8, pady=7, sticky="w")
+        ttk.Label(form, text="保存目录").grid(row=3, column=0, padx=8, pady=7, sticky="w")
+        ttk.Entry(form, textvariable=directory_value, width=40).grid(row=3, column=1, padx=8, pady=7, sticky="w")
+        ttk.Button(form, text="选择…", command=lambda: directory_value.set(filedialog.askdirectory(initialdir=directory_value.get()) or directory_value.get())).grid(row=3, column=2, padx=(0, 8), pady=7)
+        ttk.Label(form, text="自动文件名").grid(row=4, column=0, padx=8, pady=7, sticky="w")
+        ttk.Label(form, textvariable=filename_value, style="Sub.TLabel", wraplength=self.px(330)).grid(row=4, column=1, columnspan=2, padx=8, pady=7, sticky="w")
+        refresh_filename()
+        result = ttk.Label(body, text="", style="Sub.TLabel", wraplength=self.px(450))
+        result.pack(anchor="w", pady=(12, 4))
+        buttons = ttk.Frame(body, style="Card.TFrame")
+        buttons.pack(fill="x", pady=(8, 0))
+        start_button = ttk.Button(buttons, text="开始录制", style="Primary.TButton")
+        start_button.pack(side="left")
+        ttk.Button(buttons, text="取消", command=dialog.destroy).pack(side="right")
+
+        def start():
+            try:
+                duration = int(duration_value.get().strip())
+                if not 1 <= duration <= 86400:
+                    raise ValueError
+            except ValueError:
+                result.configure(text="录制时长必须是 1-86400 秒之间的整数")
+                return
+            if device.serial in self.recordings:
+                result.configure(text="已有录制任务，请等待它结束")
+                return
+            if not directory_value.get().strip():
+                result.configure(text="请选择保存目录")
+                return
+            directory = Path(directory_value.get().strip()).expanduser()
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                result.configure(text="无法创建保存目录：" + str(exc))
+                return
+            recording_format = format_value.get().lower()
+            path = directory / filename_value.get()
+            if path.exists():
+                result.configure(text="自动文件名已存在，请稍后重试")
+                refresh_filename()
+                return
+            settings = RecordingSettings(str(path), recording_format, duration, audio_value.get())
+            self.config_data.update({"recording_directory": str(directory), "recording_format": recording_format,
+                                     "recording_duration": duration, "recording_audio": audio_value.get()})
+            self.save_config()
+            self.recording_settings[device.serial] = settings
+            self.recording_paths[device.serial] = settings.path
+            self.recording_errors[device.serial] = []
+            self.log("开始录制（独立会话）: " + settings.path)
+            try:
+                self.recordings[device.serial] = self.launch_scrcpy(self.build_command(device, settings), device.serial, "录制")
+            except OSError as exc:
+                result.configure(text=f"录制启动失败：{exc}")
+                return
+            self.status.configure(text=f"正在录制：{Path(settings.path).name}")
+            self.update_device_row(device.serial)
+            dialog.destroy()
+
+        start_button.configure(command=start)
+
+    def stop_recording(self):
+        device = self.selected_device()
+        if device and device.serial in self.recordings:
+            self.request_recording_stop(self.recordings[device.serial])
+            self.status.configure(text="正在结束录制并校验文件…")
+
+    def request_recording_stop(self, process):
+        if process in self.stopping or process.poll() is not None:
+            return
+        self.stopping.add(process)
+        def work():
+            try:
+                if os.name == "nt":
+                    # Run in a separate console-free process, including when launched by BAT.
+                    import multiprocessing
+                    helper = multiprocessing.get_context("spawn").Process(
+                        target=signal_recording, args=(process.pid,))
+                    helper.start()
+                    helper.join(4)
+                    if helper.exitcode != 0:
+                        raise OSError("无法通知录制进程")
+                else:
+                    process.send_signal(signal.SIGINT)
+                process.wait(timeout=8)
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                if process.poll() is None:
+                    self.log(f"录制停止失败，等待设定时长结束：{exc}")
+                    self.after(0, lambda: self.status.configure(text="请等待定时录制完成，避免文件损坏"))
+                    self.stopping.discard(process)
+        threading.Thread(target=work, daemon=True).start()
+
+    def launch_scrcpy(self, command, serial, kind="投屏"):
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        startup = None
+        if kind == "录制" and os.name == "nt":
+            flags = subprocess.CREATE_NEW_CONSOLE
+            startup = subprocess.STARTUPINFO()
+            startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startup.wShowWindow = subprocess.SW_HIDE
+        env = os.environ.copy()
+        env["ADB"] = self.adb
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   stdin=subprocess.DEVNULL, text=False, creationflags=flags,
+                                   startupinfo=startup, env=env)
+        threading.Thread(target=self.read_process_output, args=(process, serial, kind), daemon=True).start()
+        return process
+
+    def read_process_output(self, process, serial, kind="投屏"):
+        for raw_line in iter(process.stdout.readline, b""):
+            line = decode_output(raw_line).strip()
+            if line:
+                self.log(f"scrcpy[{serial}][{kind}]: {line}")
+                if kind == "投屏":
+                    power = re.search(r"Device display turned (off|on)\b", line, re.I)
+                    if power:
+                        self.events.put(("panel", (serial, process, power[1].lower() == "off")))
+                if kind == "录制":
+                    self.recording_errors.setdefault(serial, []).append(line)
+        process.stdout.close()
+        code = process.wait()
+        if code not in (0, None):
+            self.log(f"scrcpy[{serial}][{kind}] 已退出，返回码={code}")
+        if kind == "录制":
+            try:
+                self.verify_recording(serial, code)
+            except OSError as exc:
+                self.log(f"无法检查录制文件：{exc}")
+        def finish():
+            if kind == "声音":
+                self.audio_exited(serial, process, code)
+                return
+            sessions = self.recordings if kind == "录制" else self.processes
+            if sessions.get(serial) is process:
+                sessions.pop(serial, None)
+                if kind == "投屏":
+                    self.projection_keys.sync()
+                    self.stop_audio(serial)
+                    self.fullscreen_requests.pop(serial, None)
+                    self.panel_requests.pop(serial, None)
+                    success = not code or process in self.stopping
+                    self.status.configure(text="投屏已结束" if success else "投屏异常退出，请查看运行日志")
+            self.stopping.discard(process)
+            self.update_device_row(serial)
+        if not self.closing:
+            self.after(0, finish)
+
+    def verify_recording(self, serial, exit_code):
+        path = self.recording_paths.get(serial, "")
+        if not path:
+            return
+        output = Path(path)
+        if not output.is_file():
+            details = self.recording_failure_details(serial, exit_code)
+            self.log(f"录制失败：未生成文件 {path}。{details}")
+            self.after(0, lambda: self.status.configure(text="录制失败：未生成文件"))
+            return
+        size = output.stat().st_size
+        if size <= 0:
+            self.log(f"录制失败：文件为空 {path}。{self.recording_failure_details(serial, exit_code)}")
+            self.after(0, lambda: self.status.configure(text="录制失败：文件为空"))
+            return
+        valid, detail = self.check_recording_container(output)
+        if not valid:
+            self.log(f"录制失败：文件结构检查未通过 {path}（{size} bytes）。{detail}")
+            self.after(0, lambda: self.status.configure(text="录制失败：视频文件无效"))
+            return
+        self.log(f"录制文件已完成并通过本地检查: {path} ({size} bytes)。{detail}")
+        self.after(0, lambda: self.status.configure(text=f"录制完成：{output.name}（{size} bytes）"))
+
+    @staticmethod
+    def check_recording_container(path):
+        """Perform a lightweight container check without external codecs/tools."""
+        try:
+            size = path.stat().st_size
+            with path.open("rb") as stream:
+                head = stream.read(min(size, 1024 * 1024))
+                tail = b""
+                if size > len(head):
+                    stream.seek(max(0, size - 1024 * 1024))
+                    tail = stream.read(1024 * 1024)
+            suffix = path.suffix.lower()
+            if suffix == ".mp4":
+                if len(head) < 12 or b"ftyp" not in head[:256]:
+                    return False, "MP4 缺少 ftyp 头"
+                combined = head + tail
+                if b"mdat" not in combined:
+                    return False, "MP4 缺少媒体数据区 mdat"
+                if b"moov" not in combined:
+                    return False, "MP4 缺少索引区 moov，文件可能未正常结束"
+                return True, "MP4 头、媒体数据和索引区正常"
+            if suffix == ".mkv":
+                if not head.startswith(b"\x1a\x45\xdf\xa3"):
+                    return False, "MKV 缺少 EBML 文件头"
+                if b"\x18\x53\x80\x67" not in head:
+                    return False, "MKV 缺少 Segment 区域"
+                return True, "MKV EBML 头和 Segment 正常"
+            return False, "不支持的录制文件格式：" + (suffix or "无扩展名")
+        except OSError as exc:
+            return False, "读取录制文件失败：" + str(exc)
+
+    def recording_failure_details(self, serial, exit_code):
+        lines = self.recording_errors.get(serial, [])[-3:]
+        detail = " | ".join(lines)
+        if detail:
+            return "scrcpy: " + detail
+        return f"scrcpy 返回码={exit_code}" if exit_code not in (0, None) else "请检查保存目录权限、磁盘空间和设备连接。"
+
+    def run_device_command(self, device, command, action_key=None, status="正在执行设备命令…", callback=None):
+        if not device or device.state != "device":
+            self.status.configure(text="当前设备不可用，请选择已连接并授权的手机")
+            return
+        if action_key:
+            self.set_action_busy(action_key, True, status)
+        def work():
+            code, output = CommandRunner(self.log).run([self.adb, "-s", device.serial] + command, timeout=30)
+            def done():
+                if action_key:
+                    self.set_action_busy(action_key, False)
+                if callback:
+                    callback(code, output)
+                else:
+                    self.status.configure(text="命令完成" if code == 0 else f"命令失败：{output or 'ADB 返回码 ' + str(code)}")
+            self.after(0, done)
+        threading.Thread(target=work, daemon=True).start()
+
+    def load_device_info(self):
+        device = self.selected_device_silent()
+        if not device:
+            return
+        if device.state != "device":
+            self.status.configure(text="设备未授权，无法读取设备信息")
+            return
+        self.set_action_busy("device_info", True, "正在读取设备信息…")
+        def work():
+            runner = CommandRunner(self.log)
+            queries = {
+                "型号": ["shell", "getprop", "ro.product.model"],
+                "Android": ["shell", "getprop", "ro.build.version.release"],
+                "分辨率": ["shell", "wm", "size"],
+                "电量": ["shell", "dumpsys", "battery"],
+            }
+            info = {}
+            for name, command in queries.items():
+                code, output = runner.run([self.adb, "-s", device.serial] + command)
+                info[name] = output.strip() if code == 0 and output.strip() else "不可用"
+            battery = re.search(r"level:\s*(\d+)", info["电量"])
+            battery_text = (battery.group(1) + "%") if battery else info["电量"].replace("\n", " ")[:70]
+            resolution = info["分辨率"].splitlines()[-1].replace("Physical size:", "").strip()
+            details = f"序列号：{device.serial}\n状态：{device.state}    连接：{device.connection}\n型号：{info['型号']}\nAndroid：{info['Android']}    分辨率：{resolution}\n电量：{battery_text}\n会话：{self.session_label(device.serial)}"
+            self.log("设备信息：" + details.replace("\n", " | "))
+            self.after(0, lambda: self.show_device_info(device.serial, details))
+        threading.Thread(target=work, daemon=True).start()
+
+    def show_device_info(self, serial, details):
+        selected = self.selected_device_silent()
+        if not selected or selected.serial != serial:
+            self.set_action_busy("device_info", False)
+            return
+        messagebox.showinfo("设备信息", details, parent=self.utilities_window if getattr(self, "utilities_window", None)
+                            and self.utilities_window.winfo_exists() else self)
+        self.status.configure(text="设备信息已更新")
+        self.set_action_busy("device_info", False)
+
+    def media_visibility(self, event):
+        if event.widget is self:
+            self.schedule_media(100)
+
+    def schedule_media(self, delay=0):
+        self.media_version += 1
+        if self.media_timer is not None:
+            self.after_cancel(self.media_timer)
+            self.media_timer = None
+        if self.media_serial and not self.closing and self.winfo_viewable():
+            self.media_timer = self.after(delay, self.query_media)
+
+    def query_media(self):
+        self.media_timer = None
+        if self.media_busy or self.closing or not self.media_serial or not self.winfo_viewable():
+            return
+        self.media_busy = True
+        version = self.media_version
+        serial, adb = self.media_serial, self.adb
+        local = self.device_watch.connected.is_set()
+
+        def work():
+            output = None
+            if local:
+                try:
+                    output = read_status(serial, MEDIA_QUERY)
+                except (OSError, EOFError):
+                    pass
+            if output is None:
+                code, output = CommandRunner(lambda _: None).run(
+                    [adb, "-s", serial, "shell", MEDIA_QUERY], timeout=3)
+                if code:
+                    output = ""
+            self.events.put(("media", (version, media_playing(output))))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def media_result(self, version, playing):
+        self.media_busy = False
+        if version == self.media_version:
+            if time.monotonic() < self.media_grace and playing is not self.media_playing:
+                # Some players publish their old state briefly after handling a key.
+                self.schedule_media(300)
+                return
+            self.media_grace = 0
+            self.set_media_icon(playing)
+            self.schedule_media(3000 if playing is not None and self.focus_displayof() is not None else 9000)
+        elif self.media_timer is None:
+            # Selection or playback changed during the query. Discard the old answer.
+            self.schedule_media()
+
+    def phone_action(self, name):
+        device = self.selected_device_silent()
+        if not device or device.state != "device":
+            self.status.configure(text="请先选择已连接的手机")
+            return
+
+        request = self.latest_phone_action = object()
+        media = PHONE_ACTIONS[name][:2] == ("cmd", "media_session")
+        previous = self.media_playing
+        if media:
+            self.media_action = request
+            if name in ("播放", "暂停", "播放/暂停"):
+                self.set_media_icon(not previous if name == "播放/暂停" else name == "播放")
+                self.media_grace = time.monotonic() + .75
+            # Invalidate any read already in flight, even if the command is slow.
+            self.schedule_media(1200)
+
+        def report(text):
+            if request is not self.latest_phone_action or self.selected_device_silent() != device:
+                return
+            self.status.configure(text=text)
+            if "工具箱" in self.dialogs:
+                self.utility_feedback.configure(text=text)
+
+        def complete(code, output):
+            failed = code or any(reason in output.lower() for reason in
+                                 ("exception", "denied", "unknown command", "error:", "not found"))
+            if media and self.media_action is request and device.serial == self.media_serial:
+                self.media_action = None
+                if failed:
+                    self.media_grace = 0
+                    self.set_media_icon(previous)
+                self.schedule_media(80)
+            if failed:
+                report(f"手机未能执行“{name}”，请查看日志")
+            else:
+                report(f"已发送“{name}”指令")
+
+        report(f"正在执行“{name}”…")
+        self.run_device_command(device, ["shell", *PHONE_ACTIONS[name]], callback=complete)
+
+    def send_keyevent(self, keycode):
+        device = self.selected_device()
+        if device and device.state == "device" and self.running(self.processes, device.serial):
+            if mirror_window.phone_key(self.processes[device.serial], keycode):
+                return
+        labels = {3: "主页", 4: "返回", 187: "多任务"}
+        self.run_device_command(device, ["shell", "input", "keyevent", str(keycode)], status=f"正在发送{labels.get(keycode, '按键')}…")
+
+    def set_device_screen(self, turn_on):
+        device = self.selected_device()
+        if device and self.running(self.processes, device.serial):
+            self.screen_off.set(not turn_on)
+            self.screen_changed()
+            return
+        command = ["shell", "input", "keyevent", "KEYCODE_WAKEUP" if turn_on else "KEYCODE_SLEEP"]
+        self.run_device_command(device, command, status="正在亮屏…" if turn_on else "正在息屏…")
+
+    def toggle_video_fullscreen(self):
+        device = self.selected_device_silent()
+        if not device or not self.running(self.processes, device.serial):
+            self.status.configure(text="请先开始投屏，再切换全屏")
+            return
+        self.fullscreen.set(not self.fullscreen.get())
+        self.fullscreen_changed()
+
+    def open_keyboard(self):
+        device = self.selected_device()
+        if not device or device.state != "device":
+            self.status.configure(text="请先连接手机并允许 USB 调试")
+            return
+        existing = getattr(self, "keyboard_window", None)
+        if existing and existing.winfo_exists():
+            if self.keyboard_serial != device.serial:
+                existing.lift()
+                self.status.configure(text="请先关闭另一台设备的键盘输入窗口")
+                return
+            self.position_keyboard(force=True)
+            return
+        # A normal, unowned top-level stays available when the dashboard is minimized.
+        dialog = self.keyboard_window = tk.Toplevel(self, bg="white")
+        dialog.withdraw()
+        self.keyboard_serial = device.serial
+        self.keyboard_anchor = None
+        self.keyboard_hidden = False
+        self.keyboard_last = None
+        self.keyboard_pinned = False
+        dialog.title("键盘输入 · " + (device.model or device.serial))
+        dialog.attributes("-alpha", .85)
+        def close_keyboard(_event=None):
+            self.remember_keyboard()
+            dialog.destroy()
+        dialog.protocol("WM_DELETE_WINDOW", close_keyboard)
+        dialog.bind("<Escape>", close_keyboard)
+        p = self.px
+        dialog.minsize(p(296), p(108))
+        body = ttk.Frame(dialog, padding=(p(10), p(8)))
+        body.pack(fill="both", expand=True)
+        input_points = 12
+        editor = self.keyboard_editor = tk.Text(body, width=24, height=2, font=(FONT, input_points),
+                    wrap="char", bd=0, padx=p(8), pady=p(6), highlightthickness=p(1),
+                    bg="#f5f6f7", fg="#202d3c", insertbackground="#405575",
+                    selectbackground="#d2e0fb", selectforeground="#1a324c",
+                    highlightbackground="#e6e9ed", highlightcolor="#c3cdd9", relief="flat")
+        row = ttk.Frame(body)
+        row.pack(side="bottom", fill="x", pady=(p(7), 0))
+        editor.pack(fill="both", expand=True)
+        hint = ttk.Label(row, text="会覆盖剪贴板", foreground="#647285", font=(FONT, 9), width=1)
+
+        def send(event=None):
+            current = self.selected_device_silent()
+            if not current or current.serial != device.serial or current.state != "device":
+                hint.configure(text="请选回原设备")
+                return "break"
+            process = self.processes.get(device.serial)
+            if not process or process.poll() is not None:
+                self.start_mirror()
+                hint.configure(text="点选手机输入框")
+                return "break"
+            value = editor.get("1.0", "end-1c")
+            if not value:
+                hint.configure(text="请先输入文字")
+            elif len(value.encode("utf-8")) > 60000:
+                hint.configure(text="请分段输入")
+            elif not mirror_window.find_window(process):
+                hint.configure(text="等待投屏")
+            else:
+                try:
+                    self.clipboard_clear()
+                    self.clipboard_append(value)
+                    self.last_local_clipboard = value
+                    if mirror_window.paste(process):
+                        editor.delete("1.0", "end")
+                        hint.configure(text="已请求粘贴")
+                    else:
+                        hint.configure(text="投屏已结束")
+                except tk.TclError:
+                    hint.configure(text="剪贴板忙")
+            return "break"
+
+        def clear():
+            editor.delete("1.0", "end")
+            hint.configure(text="会覆盖剪贴板")
+            editor.focus_set()
+
+        def content_changed(_event=None):
+            if not editor.edit_modified():
+                return
+            editor.edit_modified(False)
+            filled = editor.compare("end-1c", ">", "1.0")
+            self.keyboard_clear.configure(state="normal" if filled else "disabled")
+            if filled:
+                hint.configure(text="会覆盖剪贴板")
+
+        self.keyboard_submit = self.make_button(row, "输入  Ctrl+Enter", send, style="Paste.TButton")
+        self.keyboard_clear = self.make_button(row, "清空", clear, style="Clear.TButton")
+        self.keyboard_clear.state(["disabled"])
+        row.columnconfigure(0, weight=1)
+        hint.grid(row=0, column=0, sticky="ew")
+        self.keyboard_clear.grid(row=0, column=1, padx=p(7), sticky="ns")
+        self.keyboard_submit.grid(row=0, column=2, sticky="ns")
+        mirror_window.bind_composition_font(editor, FONT, input_points)
+        editor.bind("<Control-Return>", send)
+        editor.bind("<Control-KP_Enter>", send)
+        editor.bind("<<Modified>>", content_changed)
+        self.position_keyboard(force=True)
+
+        def follow():
+            if not dialog.winfo_exists() or self.closing:
+                return
+            active = self.running(self.processes, device.serial)
+            label = "输入  Ctrl+Enter" if active else "开始投屏"
+            if self.keyboard_submit.cget("text") != label:
+                self.keyboard_submit.configure(text=label)
+            self.position_keyboard()
+            dialog.after(200 if active else 500, follow)
+        follow()
+
+    def remember_keyboard(self):
+        win = getattr(self, "keyboard_window", None)
+        if os.name != "nt" or not win or not win.winfo_exists() or win.state() != "normal":
+            return
+        pos = mirror_window.normal_position(mirror_window.user.GetAncestor(win.winfo_id(), 2))
+        if pos and self.keyboard_last and pos != self.keyboard_last:
+            self.config_data["keyboard_position"] = pos
+            self.keyboard_pinned = True
+            self.save_positions()
+        self.keyboard_last = pos
+
+    def position_keyboard(self, force=False):
+        win = self.keyboard_window
+        self.remember_keyboard()
+        process = self.processes.get(self.keyboard_serial)
+        hwnd = mirror_window.find_window(process) if process and isinstance(process.pid, int) else None
+        owner = mirror_window.user.GetAncestor(hwnd, 2) if hwnd else None
+        minimized = owner and mirror_window.user.IsIconic(owner)
+        if minimized:
+            if force:
+                mirror_window.bring_forward(owner)
+                minimized = False
+            elif win.state() == "normal":
+                self.keyboard_hidden = True
+                win.withdraw()
+                return
+        if self.keyboard_hidden and not minimized:
+            self.keyboard_hidden = False
+            force = True
+        if not force and win.state() != "normal":
+            return
+        bounds = mirror_window.window_bounds(hwnd) if hwnd and not self.keyboard_pinned else None
+        moving = bounds and (force or self.keyboard_anchor != bounds)
+        if moving:
+            (left, top, right, bottom), (x0, y0, x1, y1) = bounds
+            width = max(self.px(296), min(right-left-self.px(12), self.px(420)))
+            height = max(self.px(108), win.winfo_reqheight())
+            x = min(max(x0, (left+right-width)//2), x1-width)
+            y = min(max(y0+self.px(32), top+self.px(42)), y1-height-self.px(40))
+            win.geometry(f"{width}x{height}+{x}+{y}")
+        elif force and not bounds and not self.keyboard_pinned:
+            self.center_window(win, 360, 112)
+        self.keyboard_anchor = bounds
+        if force:
+            win.deiconify()
+        if os.name == "nt" and (moving or force):
+            win.update_idletasks()
+            top = mirror_window.user.GetAncestor(win.winfo_id(), 2)
+            if force:
+                self.keyboard_pinned = mirror_window.restore_position(top, self.config_data.get("keyboard_position"))
+            self.keyboard_last = mirror_window.normal_position(top)
+        if force:
+            win.lift()
+            self.keyboard_editor.focus_force()
+        elif hwnd and mirror_window.foreground(hwnd):
+            mirror_window.raise_sidebar(win)
+
+    def send_files(self, paths=None):
+        device = self.selected_device()
+        if not device or device.state != "device":
+            self.status.configure(text="请先选择已连接的手机，再传输文件")
+            return False
+        if paths is None:
+            parent = getattr(self, "utilities_window", None)
+            paths = filedialog.askopenfilenames(title=f"发送到 {device.model or device.serial} 的 Download 文件夹",
+                                               parent=parent if parent and parent.winfo_exists() else self)
+        if not paths:
+            return False
+        if "file_transfer" in self.busy:
+            self.status.configure(text="正在传输文件，请稍候")
+            return False
+        if device != self.selected_device_silent():
+            self.status.configure(text="设备已切换，请重新选择文件")
+            return False
+        paths = [os.path.normpath(path) for path in paths]
+        if not all(Path(path).is_file() for path in paths):
+            self.status.configure(text="请选择本机文件，暂不支持文件夹或不存在的文件")
+            return False
+        self.set_action_busy("file_transfer", True, f"正在发送 {len(paths)} 个文件到手机…")
+        def work():
+            runner = CommandRunner(self.log)
+            success, failures = 0, []
+            for path in paths:
+                code, output = self.push_file(runner, device.serial, Path(path))
+                if code == 0:
+                    success += 1
+                else:
+                    failures.append(f"{Path(path).name}: {output or 'ADB 返回码 ' + str(code)}")
+            def done():
+                self.set_action_busy("file_transfer", False)
+                if failures:
+                    self.status.configure(text=f"已发送 {success}/{len(paths)} 个文件，失败原因见日志")
+                    self.log("文件传输失败：" + " | ".join(failures))
+                else:
+                    self.status.configure(text=f"已发送 {success} 个文件到 Download")
+            self.after(0, done)
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def push_file(self, runner, serial, path):
+        # Some Windows adb builds truncate Unicode basenames when given a directory.
+        # Upload to an ASCII path first and let Android apply the final name.
+        try:
+            size = path.stat().st_size
+        except OSError as error:
+            return 1, str(error)
+        adb = [self.adb, "-s", serial]
+        temp = "/sdcard/Download/.mirrordesk-" + uuid.uuid4().hex
+        dest = shlex.quote("/sdcard/Download/" + path.name)
+        result = runner.run(adb + ["push", str(path), temp], timeout=max(120, 60+size//524288))
+        if result[0] == 0:
+            check = (f'test "$(stat -c %s {temp})" = {size} && test ! -d {dest} && '
+                     f'mv -f {temp} {dest} && test "$(stat -c %s {dest})" = {size}')
+            result = runner.run(adb + ["shell", check])
+        if result[0]:
+            runner.run(adb + ["shell", "rm", "-f", temp])
+            return result[0], result[1] or "手机未确认文件名或大小，请检查剩余空间与写入权限"
+        return result
+
+    @staticmethod
+    def phone_entries(output, query=""):
+        # Android ls -p marks directories with a slash. Keep spaces in file names intact.
+        query = query.strip().casefold()
+        items = [(line.rstrip("/"), line.endswith("/")) for line in output.splitlines()
+                 if line and line not in (".", "..", "./", "../") and query in line.casefold()]
+        return sorted(items, key=lambda item: (not item[1], item[0].casefold()))
+
+    def open_file_browser(self):
+        device = self.selected_device()
+        if not device or device.state != "device":
+            self.status.configure(text="请先选择已连接并授权的手机")
+            return
+        dialog = self.new_dialog(("files", device.serial))
+        if dialog is None:
+            return
+        dialog.title("手机文件 · " + (device.model or device.serial))
+        dialog.transient(self)
+        dialog.bind("<Escape>", lambda _: dialog.destroy())
+        p = self.px
+        dialog.minsize(p(560), p(345))
+        body = ttk.Frame(dialog, padding=p(14))
+        body.pack(fill="both", expand=True)
+        path = tk.StringVar(value="/sdcard/Download")
+        query = tk.StringVar()
+        folder, output, displayed = "", "", []
+        busy = False
+        controls = ttk.Frame(body)
+        controls.pack(fill="x")
+        parent = self.make_button(controls, "上一级", lambda: refresh(posixpath.dirname(folder)))
+        parent.pack(side="left")
+        entry = ttk.Entry(controls, textvariable=path)
+        entry.pack(side="left", fill="x", expand=True, padx=p(6))
+        entry.bind("<Return>", lambda _: refresh())
+        reload_btn = self.make_button(controls, "打开 / 刷新", lambda: refresh())
+        reload_btn.pack(side="right")
+        nav = ttk.Frame(body)
+        nav.pack(fill="x", pady=p(8))
+        home = self.make_button(nav, "内部存储", lambda: refresh("/sdcard"), style="Link.TButton")
+        downloads = self.make_button(nav, "下载目录", lambda: refresh("/sdcard/Download"), style="Link.TButton")
+        home.pack(side="left")
+        downloads.pack(side="left")
+        search = ttk.Entry(nav, textvariable=query, width=18)
+        search.pack(side="right")
+        ttk.Label(nav, text="筛选", style="Sub.TLabel").pack(side="right", padx=p(6))
+
+        actions = ttk.Frame(body)
+        actions.pack(side="bottom", fill="x", pady=(p(10), 0))
+        result = ttk.Label(actions, text="", style="Sub.TLabel", width=1)
+        result.pack(side="left", fill="x", expand=True)
+        choose = self.make_button(actions, "下载选中文件", lambda: open_item(), style="Primary.TButton")
+        choose.pack(side="right")
+        listing = ttk.Treeview(body, columns=("name", "type"), show="headings", selectmode="browse")
+        listing.heading("name", text="名称", anchor="w")
+        listing.heading("type", text="类型")
+        listing.column("name", width=p(320), minwidth=p(180))
+        listing.column("type", width=p(90), stretch=False, anchor="center")
+        listing.tag_configure("folder", foreground=BLUE)
+        scroll = ttk.Scrollbar(body, command=listing.yview)
+        listing.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        listing.pack(fill="both", expand=True)
+
+        def selection(_event=None):
+            current = listing.selection()
+            item = displayed[int(current[0])] if current else None
+            choose.configure(text="打开文件夹" if item and item[1] else "下载选中文件",
+                             state="normal" if item and not busy else "disabled")
+            return item
+
+        def set_busy(value):
+            nonlocal busy
+            busy = value
+            for control in (home, downloads, reload_btn, entry, search):
+                control.configure(state="disabled" if busy else "normal")
+            parent.configure(state="disabled" if busy or folder in ("", "/", "/sdcard") else "normal")
+            selection()
+
+        def render(*_):
+            nonlocal displayed
+            if busy or not dialog.winfo_exists():
+                return
+            displayed = self.phone_entries(output, query.get())
+            listing.delete(*listing.get_children())
+            for n, (name, directory) in enumerate(displayed):
+                listing.insert("", "end", iid=str(n), values=(name, "文件夹" if directory else "文件"),
+                               tags=("folder",) if directory else ())
+            selection()
+            result.configure(text=f"{len(displayed)} 项" if displayed else
+                             ("没有匹配的文件" if query.get() else "此目录为空"))
+
+        def refresh(target=None):
+            if busy:
+                return
+            target = posixpath.normpath(target or path.get() or "/sdcard/Download")
+            if not target.startswith("/") or "\x00" in target:
+                result.configure(text="请输入以 / 开头的目录路径")
+                return
+            set_busy(True)
+            result.configure(text="正在读取目录…")
+            def work():
+                directory = shlex.quote(target)
+                code, data = CommandRunner(lambda _: None).run(
+                    [self.adb, "-s", device.serial, "shell",
+                     f"test -d {directory} && ls -1p -- {directory}"], timeout=20)
+                def done():
+                    nonlocal folder, output
+                    if not dialog.winfo_exists():
+                        return
+                    if code:
+                        path.set(folder or target)
+                        set_busy(False)
+                        result.configure(text="目录无法打开，请检查手机连接和访问权限")
+                        return
+                    folder, output = target, data
+                    path.set(folder)
+                    query.set("")
+                    set_busy(False)
+                    render()
+                if not self.closing:
+                    self.after(0, done)
+            threading.Thread(target=work, daemon=True).start()
+
+        def open_item():
+            item = selection()
+            if not item or busy:
+                return
+            name, directory = item
+            remote = posixpath.join(folder, name)
+            if directory:
+                refresh(remote)
+                return
+            local = filedialog.asksaveasfilename(parent=dialog, initialfile=Path(name).name, title="保存手机文件")
+            if not local:
+                return
+            set_busy(True)
+            result.configure(text="正在下载…")
+            def work():
+                code, _ = CommandRunner(self.log).run([self.adb, "-s", device.serial, "pull", remote, local], timeout=120)
+                def done():
+                    if dialog.winfo_exists():
+                        set_busy(False)
+                        result.configure(text="下载完成" if not code else "下载失败，请查看运行日志")
+                if not self.closing:
+                    self.after(0, done)
+            threading.Thread(target=work, daemon=True).start()
+
+        query.trace_add("write", render)
+        listing.bind("<<TreeviewSelect>>", selection)
+        listing.bind("<Double-1>", lambda e: open_item() if listing.identify_row(e.y) else None)
+        listing.bind("<Return>", lambda _: open_item())
+        listing.bind("<BackSpace>", lambda _: parent.invoke())
+        dialog.bind("<Control-f>", lambda _: search.focus_set())
+        self.center_window(dialog, 665, 490)
+        refresh()
+
+    def install_apk(self):
+        device = self.selected_device()
+        if not device or device.state != "device":
+            self.status.configure(text="请选择已连接并授权的手机后再安装 APK")
+            return
+        path = filedialog.askopenfilename(title="选择 APK", filetypes=[("Android APK", "*.apk"), ("所有文件", "*.*")])
+        if not path:
+            return
+        self.run_device_command(device, ["install", "-r", path], "apk_install", "正在安装 APK…",
+                                lambda code, output: self.status.configure(text="APK 安装成功" if code == 0 else "APK 安装失败：" + (output or "请检查签名或存储空间")))
+
+    def open_uninstall_dialog(self):
+        device = self.selected_device()
+        if not device or device.state != "device":
+            self.status.configure(text="请选择已连接并授权的手机后再卸载应用")
+            return
+        dialog = self.new_dialog(("uninstall", device.serial))
+        if dialog is None:
+            return
+        dialog.title("卸载 Android 应用 · " + device.serial); dialog.resizable(False, False); dialog.transient(self)
+        body = ttk.Frame(dialog, padding=16); body.pack(fill="both", expand=True)
+        ttk.Label(body, text="应用包名", style="Section.TLabel").pack(anchor="w")
+        package = ttk.Entry(body, width=42); package.pack(fill="x", pady=(6, 8))
+        result = ttk.Label(body, text="", style="Sub.TLabel", wraplength=self.px(380)); result.pack(anchor="w")
+        button = ttk.Button(body, text="卸载")
+        button.pack(anchor="w", pady=(10, 0))
+        def uninstall():
+            value = package.get().strip()
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", value):
+                result.configure(text="请输入完整包名，例如 com.example.app")
+                return
+            if not messagebox.askyesno(APP_NAME, f"确认从 {device.model or device.serial}（{device.serial}）卸载 {value}？"):
+                return
+            button.configure(state="disabled")
+            def done(code, output):
+                if not dialog.winfo_exists():
+                    return
+                button.configure(state="normal")
+                result.configure(text="卸载成功" if code == 0 else "卸载失败：" + (output or "ADB 命令失败"))
+                self.status.configure(text=result.cget("text"))
+            self.run_device_command(device, ["uninstall", value], "apk_uninstall", "正在卸载应用…", done)
+        button.configure(command=uninstall)
+
+    def open_shell(self):
+        device = self.selected_device()
+        if not device or device.state != "device":
+            self.status.configure(text="请选择已连接并授权的手机后再打开 ADB Shell")
+            return
+        dialog = self.new_dialog(("shell", device.serial))
+        if dialog is None:
+            return
+        dialog.title("ADB Shell · " + device.serial); self.center_window(dialog, 720, 480); dialog.transient(self)
+        body = ttk.Frame(dialog, padding=12); body.pack(fill="both", expand=True)
+        output = tk.Text(body, bg="#101820", fg="#d7e8f5", font=("Consolas", 10), state="disabled")
+        output.pack(fill="both", expand=True)
+        command = ttk.Entry(body); command.pack(fill="x", pady=(8, 4)); command.focus_set()
+        run_button = ttk.Button(body, text="执行")
+        run_button.pack(anchor="e")
+        def run():
+            value = command.get().strip()
+            if not value:
+                return
+            run_button.configure(state="disabled")
+            def work():
+                code, text = CommandRunner(self.log).run([self.adb, "-s", device.serial, "shell", value], timeout=30)
+                def done():
+                    if not dialog.winfo_exists():
+                        return
+                    output.configure(state="normal")
+                    output.insert("end", f"$ {value}\n{text or ('返回码 ' + str(code))}\n\n")
+                    output.see("end")
+                    output.configure(state="disabled")
+                    run_button.configure(state="normal")
+                    self.status.configure(text="Shell 命令完成" if code == 0 else "Shell 命令失败")
+                self.after(0, done)
+            threading.Thread(target=work, daemon=True).start()
+        run_button.configure(command=run)
+        command.bind("<Return>", lambda _event: run())
+
+    def on_clipboard_toggle(self):
+        self.status.configure(text="已开启双向剪贴板同步" if self.clipboard_sync.get() else "已关闭双向剪贴板同步")
+
+    def clipboard_sync_tick(self):
+        if self.closing:
+            return
+        if self.clipboard_sync.get():
+            device = self.selected_device_silent()
+            if device and device.state == "device":
+                try:
+                    local = self.clipboard_get()
+                except tk.TclError:
+                    local = ""
+                if local and local != self.last_local_clipboard:
+                    self.last_local_clipboard = local
+                    self.run_device_command(device, ["shell", "cmd", "clipboard", "set", shlex.quote(local)], status="已同步电脑剪贴板到手机")
+                if not self.clipboard_pull_in_progress:
+                    self.clipboard_pull_in_progress = True
+                    threading.Thread(target=self.pull_device_clipboard, args=(device,), daemon=True).start()
+        self.after(1800, self.clipboard_sync_tick)
+
+    def on_close(self):
+        """Close child windows and active scrcpy sessions before destroying Tk."""
+        if self.closing:
+            return
+        if "file_transfer" in self.busy:
+            self.status.configure(text="文件正在发送，请等待完成后再关闭")
+            self.bell()
+            return
+        if self.recordings:
+            self.status.configure(text="录制仍在进行，请先停止录制并等待保存完成。")
+            self.bell()
+            return
+        self.closing = True
+        self.remember_keyboard()
+        for serial, process in self.processes.items():
+            self.remember_video(serial, process)
+        if self.position_save:
+            self.save_positions(True)
+        self.device_watch.close()
+        self.projection_keys.close()
+        self.sidebar.close()
+        for serial in list(self.audio_processes):
+            self.stop_audio(serial)
+        for process in list(self.processes.values()):
+            try:
+                if process.poll() is None:
+                    mirror_window.close_video(process)
+            except (OSError, AttributeError, ValueError):
+                pass
+        for child in self.winfo_children():
+            if isinstance(child, tk.Toplevel):
+                try:
+                    child.destroy()
+                except tk.TclError:
+                    pass
+        self.destroy()
+
+    def pull_device_clipboard(self, device):
+        try:
+            code, output = CommandRunner(lambda _: None).run([self.adb, "-s", device.serial, "shell", "cmd", "clipboard", "get"], timeout=5)
+            text = output.strip()
+            if code == 0 and text and text != self.last_device_clipboard and text != self.last_local_clipboard:
+                self.last_device_clipboard = text
+                self.after(0, lambda: self.set_local_clipboard(text))
+        finally:
+            self.clipboard_pull_in_progress = False
+
+    def set_local_clipboard(self, text):
+        self.clipboard_clear(); self.clipboard_append(text); self.update()
+        self.last_local_clipboard = text
+        self.status.configure(text="已同步手机剪贴板到电脑")
+
+    def configure_shortcuts(self, silent=False):
+        defaults = {"mirror": "<Control-m>", "screenshot": "<Control-Shift-s>", "record": "<Control-r>", "fullscreen": "<F11>"}
+        configured = self.config_data.get("shortcuts", defaults)
+        if not isinstance(configured, dict):
+            configured = defaults
+        configured = {key: configured.get(key, value) for key, value in defaults.items()}
+        self.config_data["shortcuts"] = configured
+        for sequence, _funcid in self.shortcut_bindings:
+            self.unbind(sequence, _funcid)
+        self.shortcut_bindings = []
+        actions = {"mirror": self.start_mirror, "screenshot": self.capture_screenshot,
+                   "record": self.record_screen, "fullscreen": self.toggle_video_fullscreen}
+        for action, sequence in configured.items():
+            if action in actions and isinstance(sequence, str) and sequence.startswith("<"):
+                try:
+                    handler = self.bind(sequence, lambda _event, command=actions[action]: command(), add=True)
+                    self.shortcut_bindings.append((sequence, handler))
+                except tk.TclError:
+                    self.log(f"已跳过无效快捷键 {sequence}")
+        if not silent:
+            self.status.configure(text="快捷键配置已保存")
+
+    def open_shortcut_settings(self):
+        dialog = self.new_dialog("shortcuts")
+        if dialog is None:
+            return
+        dialog.title("快捷键配置"); dialog.resizable(False, False); dialog.transient(self)
+        body = ttk.Frame(dialog, padding=16); body.pack(fill="both", expand=True)
+        current = self.config_data.get("shortcuts", {})
+        fields = [("mirror", "开始投屏"), ("screenshot", "保存截图"), ("record", "开始录制"), ("fullscreen", "投屏全屏")]
+        values = {}
+        for row, (key, label) in enumerate(fields):
+            ttk.Label(body, text=label).grid(row=row, column=0, sticky="w", padx=(0, 12), pady=5)
+            values[key] = tk.StringVar(value=current.get(key, {"mirror": "<Control-m>", "screenshot": "<Control-Shift-s>", "record": "<Control-r>", "fullscreen": "<F11>"}[key]))
+            ttk.Entry(body, textvariable=values[key], width=28).grid(row=row, column=1, pady=5)
+        hint = ttk.Label(body, text="格式示例：<Control-m>、<Control-Shift-s>、<F11>", style="Sub.TLabel")
+        hint.grid(row=len(fields), column=0, columnspan=2, sticky="w", pady=(8, 4))
+        def save():
+            new_values = {key: variable.get().strip() for key, variable in values.items()}
+            if any(seq in ("<F4>", "<Key-F4>", "<KeyPress-F4>") for seq in new_values.values()):
+                hint.configure(text="F4 已用于投屏窗口，请选择其他按键")
+                return
+            if any(not value.startswith("<") or not value.endswith(">") for value in new_values.values()):
+                hint.configure(text="快捷键格式必须使用尖括号，例如 <Control-m>")
+                return
+            if len(set(new_values.values())) != len(new_values):
+                hint.configure(text="请为不同功能设置不同的快捷键")
+                return
+            try:
+                for seq in new_values.values():
+                    dialog.bind(seq, lambda _: None)
+                    dialog.unbind(seq)
+            except tk.TclError:
+                hint.configure(text="无法识别快捷键，请检查按键名称")
+                return
+            self.config_data["shortcuts"] = new_values
+            self.save_config(); self.configure_shortcuts(); dialog.destroy()
+        ttk.Button(body, text="保存", style="Primary.TButton", command=save).grid(row=len(fields) + 1, column=0, pady=(8, 0), sticky="w")
+
+    def batch_screenshot(self):
+        device = self.selected_device()
+        if not device or device.state != "device":
+            self.status.configure(text="请选择已连接并授权的手机后再批量截图")
+            return
+        dialog = self.new_dialog(("batch", device.serial))
+        if dialog is None:
+            return
+        dialog.title("批量截图"); dialog.resizable(False, False); dialog.transient(self)
+        body = ttk.Frame(dialog, padding=16); body.pack(fill="both", expand=True)
+        count = tk.StringVar(value="5"); interval = tk.StringVar(value="2")
+        ttk.Label(body, text="截图数量").grid(row=0, column=0, sticky="w", pady=5); ttk.Entry(body, textvariable=count, width=12).grid(row=0, column=1, pady=5)
+        ttk.Label(body, text="间隔（秒）").grid(row=1, column=0, sticky="w", pady=5); ttk.Entry(body, textvariable=interval, width=12).grid(row=1, column=1, pady=5)
+        result = ttk.Label(body, text="", style="Sub.TLabel"); result.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 2))
+        def start():
+            try:
+                total, pause = int(count.get()), float(interval.get())
+                if not 1 <= total <= 200 or not 0 <= pause <= 3600: raise ValueError
+            except ValueError:
+                result.configure(text="数量为 1-200，间隔为 0-3600 秒"); return
+            directory = filedialog.askdirectory(title="选择批量截图保存目录")
+            if not directory: return
+            dialog.destroy(); self.set_action_busy("screenshot", True, "正在批量截图…")
+            def work():
+                saved = 0
+                safe_model = re.sub(r"[^A-Za-z0-9_-]+", "_", device.model or "android").strip("_") or "android"
+                for index in range(total):
+                    filename = Path(directory) / f"{safe_model}_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{index + 1:03d}.png"
+                    try:
+                        result_run = subprocess.run([self.adb, "-s", device.serial, "exec-out", "screencap", "-p"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                        if result_run.returncode == 0 and result_run.stdout.startswith(b"\x89PNG"):
+                            filename.write_bytes(result_run.stdout); saved += 1
+                        else:
+                            self.log(f"批量截图失败[{index + 1}]：{decode_output(result_run.stderr) or '未返回 PNG'}")
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        self.log(f"批量截图失败[{index + 1}]：{exc}")
+                    if index < total - 1: time.sleep(pause)
+                self.after(0, lambda: (self.set_action_busy("screenshot", False), self.status.configure(text=f"批量截图完成：{saved}/{total} 张")))
+            threading.Thread(target=work, daemon=True).start()
+        ttk.Button(body, text="开始", style="Primary.TButton", command=start).grid(row=3, column=0, pady=(8, 0), sticky="w")
+
+    def choose_tools(self):
+        for name in ("adb", "scrcpy"):
+            path = filedialog.askopenfilename(title=f"选择 {name}.exe（取消可保留当前路径）",
+                                              filetypes=[(name, name + ".exe")])
+            if path:
+                setattr(self, name, path)
+                self.config_data[name] = path
+        self.save_config()
+        self.refresh_devices()
+
+
+def signal_recording(pid):
+    """Ask scrcpy to finalize its file without interrupting the parent terminal."""
+    import ctypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.FreeConsole()
+    if not kernel.AttachConsole(pid):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not kernel.SetConsoleCtrlHandler(None, True) or not kernel.GenerateConsoleCtrlEvent(0, 0):
+            raise ctypes.WinError(ctypes.get_last_error())
+        time.sleep(0.2)
+    finally:
+        kernel.FreeConsole()
+
+
+if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()
+    MirrorDesk().mainloop()
