@@ -305,6 +305,23 @@ class AppWindows(unittest.TestCase):
         self.assertIn("未确认", projection.wechat_state(dump.replace("com.tencent.mm/", "com.other.app/")))
         self.assertIn("未检测到", projection.wechat_state(dump.replace("SECURE", "NOT_FOCUSABLE")))
 
+    def test_wechat_metadata_and_focus(self):
+        dump = "mCurrentFocus=Window{abc u0 com.tencent.mm/.Main}\n Window #1 Window{abc u0 com.tencent.mm/.Main}:\n mDisplayId=0 fl=0x00002000 isVisible()=true"
+        self.assertIn("受保护", projection.wechat_state(dump))
+        self.assertIn("未确认", projection.wechat_state(dump.replace("{abc", "{xyz", 1)))
+        self.assertIn("未检测到", projection.wechat_state(dump.replace("0x00002000", "0x00000000")))
+
+    def test_wechat_retry_only_once_and_never_force_stop(self):
+        self.ui.running.return_value = True
+        self.ui.option_serial = "abc"
+        projection.open_primary(self.ui, "abc", projection.WECHAT)
+        for _ in range(2):
+            self.ui.run_device_command.call_args.kwargs["callback"](1, "Error: unable to resolve Intent")
+        self.assertEqual(self.ui.run_device_command.call_count, 2)
+        cmd = self.ui.run_device_command.call_args.args[1]
+        self.assertIn("com.tencent.mm/.ui.LauncherUI", cmd)
+        self.assertNotIn("-S", cmd)
+
     def test_wechat_restart_is_explicit(self):
         self.ui.running.return_value = True
         projection.open_primary(self.ui, "abc", projection.WECHAT)

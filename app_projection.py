@@ -80,33 +80,41 @@ def launch(app, serial, package, label, sdk):
 
 def wechat_state(text):
     """Only report display and protection metadata, never window titles or content."""
-    focus = re.search(r"(?m)^\s*mCurrentFocus=Window\{([^ }]+)[^\n]*?\bcom\.tencent\.mm/", text)
+    focus = re.search(r"(?m)^\s*mCurrentFocus\s*=\s*Window\{([^ }]+)", text)
     candidates = []
     for block in re.split(r"(?m)^\s*Window #\d+ Window\{", text)[1:]:
         title = block.split("\n", 1)[0]
-        if "com.tencent.mm/" not in title:
+        if not re.search(r"\scom\.tencent\.mm(?:/|\s|\})", title):
             continue
         display = re.search(r"\bmDisplayId=(\d+)", block)
         if not display:
             continue
         focused = bool(focus and title.startswith(focus[1] + " "))
-        visible = bool(re.search(r"\b(?:isVisible|isOnScreen|isReadyForDisplay\(\))=true", block))
-        if not (focused or visible):
+        visible = bool(re.search(r"\b(?:isVisible|isOnScreen|isReadyForDisplay)(?:\(\))?=true", block))
+        if not focused and (focus or not visible):
             continue
-        secure = bool(re.search(r"\b(?:isSecure|mSecure)=true|\bSECURE\b", block))
+        secure = bool(re.search(r"\b(?:isSecure|mSecure)(?:\(\))?=true|\b(?:FLAG_)?SECURE\b", block))
+        flags = re.findall(r"\bfl=0x([0-9a-fA-F]+)\b", block)
+        secure |= any(int(value, 16) & 0x2000 != 0 for value in flags)
         candidates.append((focused, int(display[1]), secure))
     if not candidates:
         return "未确认微信前台窗口，请在手机主屏打开微信后重试"
     focused, display, secure = max(candidates)
-    if display:
-        return f"微信仍在副屏 {display}，保存内容后可选择「重启微信」"
+    where = f"副屏 {display}" if display else "主屏"
+    prefix = f"微信{'前台' if focused else '可见'}窗口位于{where}，"
     if secure:
-        return "微信主屏窗口标记为受保护，系统可能限制投屏"
-    return "微信位于主屏，未检测到明确保护标记。若仍黑屏，请对比手机本机截图"
+        return prefix + "窗口标记为受保护，系统可能限制投屏"
+    return prefix + "未检测到明确保护标记，仍可能有系统级投屏限制"
 
 
-def check_wechat(app, serial, video):
-    if app.closing or app.processes.get(serial) is not video or video.poll() is not None:
+def check_wechat(app, serial, video=None, dialog=None):
+    def current():
+        if app.closing:
+            return False
+        if dialog is not None:
+            return dialog.winfo_exists() and app.option_serial == serial
+        return video is not None and app.processes.get(serial) is video and video.poll() is None
+    if not current():
         return
     def work():
         try:
@@ -116,10 +124,12 @@ def check_wechat(app, serial, video):
         except (OSError, subprocess.SubprocessError):
             result = "无法读取窗口状态，请检查手机连接"
         def report():
-            if app.processes.get(serial) is video and video.poll() is None:
+            if current():
                 app.log("微信窗口检查 · " + result)
                 if app.option_serial == serial:
                     app.status.configure(text=result)
+                if dialog is not None:
+                    messagebox.showinfo("微信窗口检测", result, parent=dialog)
         if not app.closing:
             app.after(0, report)
     threading.Thread(target=work, daemon=True).start()
@@ -151,11 +161,17 @@ def open_primary(app, serial, package, attempts=50, *, restart=False):
         return
     app.bring_back_video()
     video = app.processes.get(serial)
-    def done(code, output):
+    def done(code, output, retried=False):
         if not app.closing and app.option_serial == serial:
+            if package == WECHAT and not retried and "unable to resolve intent" in output.lower():
+                app.log("微信默认入口无法解析，尝试主屏显式入口")
+                app.run_device_command(device, ["shell", "am", "start", "--display", "0",
+                    "--user", "current", "-n", "com.tencent.mm/.ui.LauncherUI"],
+                    callback=lambda c, out: done(c, out, True), timeout=8)
+                return
             failed = code or "Error" in output or "Exception" in output
             app.status.configure(text="无法在主屏打开，请解锁手机后手动打开应用" if failed else "已请求在手机主屏打开应用")
-            if not failed and package == WECHAT and video:
+            if package == WECHAT and video:
                 app.after(1800, check_wechat, app, serial, video)
     options = ["-S", "--user", "current"] if restart else []
     app.run_device_command(device, ["shell", "am", "start", "--display", "0", *options, "-a",
@@ -182,7 +198,8 @@ def picker(app):
     top.pack(fill="x")
     ttk.Label(top, text="应用投屏", style="Title.TLabel").pack(side="left")
     ttk.Label(top, text=device.model or "Android", style="Sub.TLabel").pack(side="right")
-    ttk.Label(body, text="微信双击默认在主屏打开。黑屏时可选「重启微信」，请先保存内容。",
+    app.make_button(top, "检测微信", lambda: check_wechat(app, serial, dialog=win)).pack(side="right", padx=p(10))
+    ttk.Label(body, text="微信黑屏时，先在手机上打开微信，再点「检测微信」。检测不会重启应用。",
               style="Sub.TLabel").pack(anchor="w", pady=(p(4), p(12)))
     search = ttk.Frame(body)
     search.pack(fill="x")
@@ -202,7 +219,7 @@ def picker(app):
     scroll.pack(side="right", fill="y")
     tree.pack(fill="both", expand=True)
     bottom = ttk.Frame(body)
-    bottom.pack(fill="x")
+    bottom.pack(side="bottom", fill="x", before=area)
     note = ttk.Label(bottom, style="Sub.TLabel", wraplength=p(232))
     note.pack(side="left", fill="x", expand=True)
     items = {}
