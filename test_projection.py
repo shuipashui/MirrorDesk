@@ -5,7 +5,86 @@ import unittest
 from unittest.mock import Mock, patch
 
 import app
+import device_watch
 import app_projection as projection
+
+
+class PanelWake(unittest.TestCase):
+    @staticmethod
+    def touch(stamp, action, node=3):
+        return f"[   {stamp:.6f}] /dev/input/event{node}: EV_KEY   BTN_TOUCH   {action}\r\n".encode()
+
+    def test_double_tap_requires_two_short_contacts_on_one_device(self):
+        for second, node, end, expected in [(1.2, 3, 1.3, True), (1.2, 4, 1.3, False),
+                                            (1.7, 3, 1.8, False), (1.2, 3, 1.6, False)]:
+            detector = device_watch.PanelGesture()
+            self.assertFalse(detector.feed(self.touch(1, "DOWN")))
+            self.assertFalse(detector.feed(self.touch(1.08, "UP")))
+            self.assertFalse(detector.feed(self.touch(second, "DOWN", node)))
+            self.assertEqual(detector.feed(self.touch(end, "UP", node)), expected)
+
+    def test_hardware_wake_only(self):
+        detector = device_watch.PanelGesture()
+        event = b"[ 999.012345] /dev/input/event1: EV_KEY KEY_WAKEUP DOWN"
+        self.assertFalse(detector.feed(event.replace(b"KEY_WAKEUP", b"KEY_VOLUMEUP")))
+        self.assertTrue(detector.feed(event))
+
+    def test_split_socket_and_cancellation(self):
+        data = b"".join(self.touch(t, a) for t, a in
+                        [(1, "DOWN"), (1.1, "UP"), (1.2, "DOWN"), (1.3, "UP")])
+        stop = app.threading.Event()
+        with patch.dict(os.environ, {}, clear=True), patch("device_watch.socket.create_connection") as conn:
+            stream = conn.return_value.__enter__.return_value
+            stream.recv.side_effect = [b"OKAY", b"OKAY", data[:24], data[24:], b"OKAY", b"OKAY"]
+            self.assertTrue(device_watch.wait_panel_gesture("abc", stop))
+            stop.set()
+            self.assertFalse(device_watch.wait_panel_gesture("abc", stop))
+
+    def test_wake_waits_for_panel_ack_and_ignores_stale_callback(self):
+        video = Mock()
+        ui = Mock(devices=[app.Device("abc", "device", "Example")], closing=False,
+                  processes={"abc": video}, panel_off={"abc": True}, panel_requests={}, option_serial="abc")
+        ui.request_panel.side_effect = lambda *args: app.MirrorDesk.request_panel(ui, *args)
+        with patch.object(app.mirror_window, "set_screen_off", return_value=True) as send:
+            app.MirrorDesk.wake_phone(ui, "abc", video)
+            callback = ui.run_device_command.call_args.kwargs["callback"]
+            video._power_epoch = object()
+            callback(0, "")
+            send.assert_not_called()
+            app.MirrorDesk.wake_phone(ui, "abc", video)
+            ui.run_device_command.call_args.kwargs["callback"](0, "")
+            send.assert_called_once_with(video, False)
+            self.assertTrue(ui.panel_off["abc"])
+            app.MirrorDesk.panel_confirmed(ui, "abc", video, False)
+            self.assertFalse(ui.panel_off["abc"])
+            ui.screen_off.set.assert_called_once_with(False)
+
+    def test_watch_only_while_blank_and_cancel_on_restore(self):
+        video = Mock()
+        video.poll.return_value = None
+        ui = Mock(closing=False, processes={"abc": video}, panel_off={"abc": False}, panel_requests={})
+        ticks = []
+        def schedule(delay, callback, *args):
+            if delay:
+                ticks.append(callback)
+            else:
+                callback(*args)
+        ui.after.side_effect = schedule
+        with patch.object(app.mirror_window, "video_click", return_value=False), \
+             patch("app.time.monotonic", return_value=10), \
+             patch("app.wait_panel_gesture", return_value=True) as gesture, \
+             patch("app.threading.Thread") as worker:
+            app.MirrorDesk.watch_power(ui, "abc", video)
+            worker.assert_not_called()
+            ui.panel_off["abc"] = True
+            ticks.pop()()
+            job = worker.call_args.kwargs
+            job["target"](*job["args"])
+            ui.wake_phone.assert_called_once_with("abc", video)
+            ui.panel_off["abc"] = False
+            ticks.pop()()
+            self.assertTrue(gesture.call_args.args[1].is_set())
+            worker.assert_called_once()
 
 
 class AppWindows(unittest.TestCase):

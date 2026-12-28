@@ -1,5 +1,6 @@
 """Subscribe to device changes from the local adb server instead of spawning adb on a timer."""
 import os
+import re
 import socket
 import threading
 
@@ -45,6 +46,68 @@ def read_status(serial, query):
                 return data.decode("utf-8", errors="replace")
             data.extend(block)
         raise OSError("Unexpectedly large ADB status")
+
+
+# Filter on Android. Do not send coordinates or unrelated keys over ADB.
+TOUCH_QUERY = """getevent -lt 2>/dev/null | while IFS= read -r line; do
+case "$line" in
+  *EV_KEY*BTN_TOUCH*DOWN*|*EV_KEY*BTN_TOUCH*UP*|*EV_KEY*KEY_WAKEUP*DOWN*|*EV_KEY*KEY_DOUBLETAP*DOWN*) echo "$line";;
+esac
+done"""
+
+
+class PanelGesture:
+    event = re.compile(rb"\[\s*(\d+\.\d+)\]\s+(/dev/input/event\d+):\s+EV_KEY\s+"
+                       rb"(BTN_TOUCH|KEY_WAKEUP|KEY_DOUBLETAP)\s+(DOWN|UP)\s*$")
+
+    def __init__(self):
+        self.down = {}
+        self.released = {}
+
+    def feed(self, line):
+        match = self.event.search(line)
+        if not match:
+            return False
+        stamp, node, key, action = match.groups()
+        if key != b"BTN_TOUCH":
+            return action == b"DOWN"
+        now = float(stamp)
+        if action == b"DOWN":
+            self.down[node] = now
+            return False
+        start = self.down.pop(node, None)
+        last = self.released.pop(node, None)
+        if start is None or not 0 <= now - start <= .22:
+            return False
+        if last is not None and .025 <= start - last <= .36 and now - last <= .5:
+            return True
+        self.released[node] = now
+        return False
+
+
+def wait_panel_gesture(serial, stop):
+    """One cancellable subscription per blanked panel on the default ADB server."""
+    if any(os.environ.get(k) for k in ("ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS", "ANDROID_ADB_SERVER_PORT")):
+        return False
+    gesture = PanelGesture()
+    with socket.create_connection(("127.0.0.1", 5037), timeout=2) as stream:
+        request_service(stream, b"host:transport:" + serial.encode("utf-8"))
+        request_service(stream, b"shell:" + TOUCH_QUERY.encode("ascii"))
+        stream.settimeout(.25)
+        pending = b""
+        while not stop.is_set():
+            try:
+                data = stream.recv(4096)
+            except socket.timeout:
+                continue
+            if not data:
+                break
+            *lines, pending = (pending + data).split(b"\n")
+            if len(pending) > 1024:
+                break
+            if any(gesture.feed(line) for line in lines):
+                return True
+    return False
 
 
 class DeviceWatch:

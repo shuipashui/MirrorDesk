@@ -14,7 +14,7 @@ from desktop import Desktop, Switch, FONT, BLUE, SLATE, AUDIO_MODES
 import mirror_window
 import wireless_qr
 import shot_editor
-from device_watch import DeviceWatch, read_status, local_devices
+from device_watch import DeviceWatch, read_status, local_devices, wait_panel_gesture
 from projection_keys import ProjectionKeys
 import subprocess
 import threading
@@ -1269,15 +1269,15 @@ class MirrorDesk(Desktop, tk.Tk):
         device = next((d for d in self.devices if d.serial == serial and d.state == "device"), None)
         if not device or self.processes.get(serial) is not process:
             return
+        epoch = getattr(process, "_power_epoch", 0)
         def done(code, output):
             if self.closing or self.processes.get(serial) is not process:
                 return
-            if not code and process and self.panel_off.get(serial):
-                if self.option_serial == serial:
-                    self.screen_off.set(False)
-                    self.screen_changed()
-                    return
-                mirror_window.set_screen_off(process, False)
+            if epoch != getattr(process, "_power_epoch", 0) or serial in self.panel_requests:
+                return
+            if process and self.panel_off.get(serial):
+                self.request_panel(serial, process, False)
+                return
             if self.option_serial == serial:
                 self.status.configure(text="唤醒失败，请检查连接" if code else "已发送唤醒请求，若锁屏画面受保护请在手机上解锁")
         self.run_device_command(device, ["shell", "input", "keyevent", "KEYCODE_WAKEUP"], callback=done, timeout=4)
@@ -1288,8 +1288,25 @@ class MirrorDesk(Desktop, tk.Tk):
         clicked = busy = False
         due = first = time.monotonic() + 1.5
         last_click = 0
+        listener = listener_epoch = None
         def active():
             return not self.closing and self.processes.get(serial) is process and process.poll() is None
+        def gesture_received(stop, epoch, detected):
+            if (stop.is_set() or not active() or not self.panel_off.get(serial)
+                    or serial in self.panel_requests or epoch != getattr(process, "_power_epoch", 0)):
+                return
+            if detected:
+                self.log("检测到实体屏双击或唤醒手势，正在亮屏")
+                self.wake_phone(serial, process)
+            else:
+                self.log("无法监听实体屏手势，仍可右键“手机息屏”唤醒")
+        def listen(stop, epoch):
+            try:
+                detected = wait_panel_gesture(serial, stop)
+            except (OSError, EOFError):
+                detected = False
+            if not stop.is_set() and not self.closing:
+                self.after(0, gesture_received, stop, epoch, detected)
         def receive(state, wake, timestamp, epoch):
             nonlocal busy, previous, last_wake
             busy = False
@@ -1299,8 +1316,7 @@ class MirrorDesk(Desktop, tk.Tk):
                 self.wake_phone(serial, process)
             elif (state == "Awake" and self.panel_off.get(serial) and
                   (previous in ("Asleep", "Dozing") or (timestamp and last_wake and timestamp != last_wake))):
-                mirror_window.set_screen_off(process, False)
-                self.panel_confirmed(serial, process, False)
+                self.request_panel(serial, process, False)
             previous, last_wake = state, timestamp if self.panel_off.get(serial) else None
         def probe(wake, epoch):
             query = "dumpsys power | grep -E 'mWakefulness=|mLastWakeTime=' | head -n 2"
@@ -1316,8 +1332,18 @@ class MirrorDesk(Desktop, tk.Tk):
                 self.after(0, receive, wake_state(text), wake, stamp[1] if stamp else None, epoch)
         def tick():
             nonlocal clicked, busy, due, first, last_click
-            if not active():
+            nonlocal listener, listener_epoch
+            running = active()
+            epoch = getattr(process, "_power_epoch", 0)
+            blank = running and self.panel_off.get(serial) and serial not in self.panel_requests
+            if listener and (not blank or epoch != listener_epoch):
+                listener.set()
+                listener = None
+            if not running:
                 return
+            if blank and listener is None:
+                listener, listener_epoch = threading.Event(), epoch
+                threading.Thread(target=listen, args=(listener, epoch), daemon=True).start()
             down = mirror_window.video_click(process)
             now = time.monotonic()
             click = down and not clicked and (previous != "Awake" or now - last_click > 5)
@@ -1329,7 +1355,7 @@ class MirrorDesk(Desktop, tk.Tk):
                 if startup:
                     first = None
                 busy, due = True, now + 2
-                threading.Thread(target=probe, args=(bool(click or startup), getattr(process, "_power_epoch", 0)), daemon=True).start()
+                threading.Thread(target=probe, args=(bool(click or (startup and not blank)), epoch), daemon=True).start()
             self.after(32, tick)
         tick()
 
@@ -1343,6 +1369,9 @@ class MirrorDesk(Desktop, tk.Tk):
             return
         serial = device.serial
         process = self.processes[serial]
+        self.request_panel(serial, process, off)
+
+    def request_panel(self, serial, process, off):
         token = object()
         process._power_epoch = object()
         self.panel_requests[serial] = (token, off)
