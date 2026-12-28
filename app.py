@@ -10,11 +10,11 @@ import shutil
 import socket
 import ipaddress
 import posixpath
-from desktop import Desktop, Switch, FONT, BLUE, SLATE
+from desktop import Desktop, Switch, FONT, BLUE, SLATE, AUDIO_MODES
 import mirror_window
 import wireless_qr
 import shot_editor
-from device_watch import DeviceWatch, read_status
+from device_watch import DeviceWatch, read_status, local_devices
 from projection_keys import ProjectionKeys
 import subprocess
 import threading
@@ -185,6 +185,21 @@ def decode_output(value):
     return value.decode("mbcs", errors="replace")
 
 
+def auto_profile(width, height, wireless):
+    # Long edge is an encoder limit. Preserve extra source pixels for downscaling.
+    edge = max(width, height)
+    limit = 1600 if edge < 1500 else 1920 if edge < 1900 else 2400 if edge < 2560 else 2880
+    if wireless:
+        limit = min(limit, 1600)
+    rate = 6 if wireless else (9 if limit <= 1920 else 12 if limit <= 2400 else 16)
+    return ["--max-size", str(limit), "--max-fps", "60", "--video-bit-rate", f"{rate}M"]
+
+
+def wake_state(text):
+    match = re.search(r"mWakefulness=(Awake|Asleep|Dozing|Dreaming)\b", text)
+    return match[1] if match else None
+
+
 class MirrorDesk(Desktop, tk.Tk):
     def __init__(self):
         mirror_window.enable_dpi()
@@ -215,6 +230,7 @@ class MirrorDesk(Desktop, tk.Tk):
         self.option_serial = None
         self.fullscreen_requests = {}
         self.recordings = {}
+        self.record_wait = {}
         self.stopping = set()
         self.recording_paths = {}
         self.recording_names = {}
@@ -255,7 +271,7 @@ class MirrorDesk(Desktop, tk.Tk):
         self.bind("<FocusIn>", self.media_visibility, add=True)
         self.configure_shortcuts(silent=True)
         self.after(100, self.consume_events)
-        self.refresh_devices()
+        self.after(50, self.refresh_devices)
         self.after(1500, self.usb_watch_tick)
         self.after(700, self.sync_fullscreen)
         self.after(1800, self.clipboard_sync_tick)
@@ -269,6 +285,8 @@ class MirrorDesk(Desktop, tk.Tk):
             for key in ("recent_wireless", "paired_wireless"):
                 if not isinstance(config.get(key), list):
                     config[key] = []
+            config.pop("double_tap", None)
+            config.pop("software_renderer", None)
             return config
         except (OSError, ValueError):
             return {}
@@ -511,7 +529,15 @@ class MirrorDesk(Desktop, tk.Tk):
             self.set_action_busy("refresh", True, "正在刷新设备…")
         def work():
             runner = CommandRunner((lambda _: None) if silent else self.log)
-            code, output = runner.run([self.adb, "devices", "-l"], timeout=8)
+            output = local_devices() if Path(self.adb).is_file() else None
+            if output is None:
+                code, output = runner.run([self.adb, "devices", "-l"], timeout=12)
+            else:
+                code = 0
+            if code and code not in (126, 127) and not self.closing and not silent:
+                self.log("ADB 首次连接失败，正在重试…")
+                time.sleep(.4)
+                code, output = runner.run([self.adb, "devices", "-l"], timeout=10)
             found = self.parse_adb_devices(output, self.connection_sources) if not code else []
             if not self.closing:
                 self.after(0, lambda: self.show_devices(found, code, silent))
@@ -1188,7 +1214,9 @@ class MirrorDesk(Desktop, tk.Tk):
             command += ["--window-title", f"MirrorDesk · {device.model or device.serial}",
                         "--push-target=/sdcard/Download/",
                         f"--keyboard={keyboard}", f"--mouse={mouse}"]
-        if self.preset.get().startswith("流畅"):
+        if self.preset.get().startswith("自动"):
+            command += auto_profile(self.winfo_screenwidth(), self.winfo_screenheight(), device.transport == "Wi-Fi")
+        elif self.preset.get().startswith("流畅"):
             command += ["--max-size", "1280", "--max-fps", "30", "--video-bit-rate", "4M"]
         elif self.preset.get().startswith("低延迟"):
             command += ["--max-size", "1280", "--max-fps", "60", "--video-bit-rate", "5M"]
@@ -1199,6 +1227,9 @@ class MirrorDesk(Desktop, tk.Tk):
         # The independently switchable player owns audio, never the video window.
         if not recording or not recording.include_audio:
             command.append("--no-audio")
+        if not recording:
+            if mouse == "sdk":
+                command.append("--no-mouse-hover")
         if not recording and self.screen_off.get(): command.append("--turn-screen-off")
         if not recording and self.fullscreen.get(): command.append("--fullscreen")
         if recording:
@@ -1228,6 +1259,80 @@ class MirrorDesk(Desktop, tk.Tk):
         self.fullscreen.set(self.fullscreen_enabled.get(serial, False))
         self.screen_off.set(self.panel_off.get(serial, False))
 
+    def wake_selected(self):
+        device = self.selected_device_silent()
+        if device and device.state == "device":
+            self.wake_phone(device.serial, self.processes.get(device.serial))
+
+    def wake_phone(self, serial, process):
+        # WAKEUP is idempotent, unlike POWER. Leave keyguard and authentication to Android.
+        device = next((d for d in self.devices if d.serial == serial and d.state == "device"), None)
+        if not device or self.processes.get(serial) is not process:
+            return
+        def done(code, output):
+            if self.closing or self.processes.get(serial) is not process:
+                return
+            if not code and process and self.panel_off.get(serial):
+                if self.option_serial == serial:
+                    self.screen_off.set(False)
+                    self.screen_changed()
+                    return
+                mirror_window.set_screen_off(process, False)
+            if self.option_serial == serial:
+                self.status.configure(text="唤醒失败，请检查连接" if code else "已发送唤醒请求，若锁屏画面受保护请在手机上解锁")
+        self.run_device_command(device, ["shell", "input", "keyevent", "KEYCODE_WAKEUP"], callback=done, timeout=4)
+
+    def watch_power(self, serial, process):
+        # Probe on first frame and clicks. Poll only while the physical panel is blanked.
+        previous = last_wake = None
+        clicked = busy = False
+        due = first = time.monotonic() + 1.5
+        last_click = 0
+        def active():
+            return not self.closing and self.processes.get(serial) is process and process.poll() is None
+        def receive(state, wake, timestamp, epoch):
+            nonlocal busy, previous, last_wake
+            busy = False
+            if not active() or not state or serial in self.panel_requests or epoch != getattr(process, "_power_epoch", 0):
+                return
+            if state in ("Asleep", "Dozing", "Dreaming") and wake:
+                self.wake_phone(serial, process)
+            elif (state == "Awake" and self.panel_off.get(serial) and
+                  (previous in ("Asleep", "Dozing") or (timestamp and last_wake and timestamp != last_wake))):
+                mirror_window.set_screen_off(process, False)
+                self.panel_confirmed(serial, process, False)
+            previous, last_wake = state, timestamp if self.panel_off.get(serial) else None
+        def probe(wake, epoch):
+            query = "dumpsys power | grep -E 'mWakefulness=|mLastWakeTime=' | head -n 2"
+            try:
+                if any(os.environ.get(k) for k in ("ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS", "ANDROID_ADB_SERVER_PORT")):
+                    _, text = CommandRunner(lambda _: None).run([self.adb, "-s", serial, "shell", query], timeout=3)
+                else:
+                    text = read_status(serial, query)
+            except (OSError, EOFError):
+                text = ""
+            if not self.closing:
+                stamp = re.search(r"mLastWakeTime=(\d+)", text)
+                self.after(0, receive, wake_state(text), wake, stamp[1] if stamp else None, epoch)
+        def tick():
+            nonlocal clicked, busy, due, first, last_click
+            if not active():
+                return
+            down = mirror_window.video_click(process)
+            now = time.monotonic()
+            click = down and not clicked and (previous != "Awake" or now - last_click > 5)
+            clicked = down
+            startup = first and now >= first
+            if not busy and (click or startup or (self.panel_off.get(serial) and now >= due)):
+                if click:
+                    last_click = now
+                if startup:
+                    first = None
+                busy, due = True, now + 2
+                threading.Thread(target=probe, args=(bool(click or startup), getattr(process, "_power_epoch", 0)), daemon=True).start()
+            self.after(32, tick)
+        tick()
+
     def screen_changed(self):
         device = self.selected_device_silent()
         off = self.screen_off.get()
@@ -1239,6 +1344,7 @@ class MirrorDesk(Desktop, tk.Tk):
         serial = device.serial
         process = self.processes[serial]
         token = object()
+        process._power_epoch = object()
         self.panel_requests[serial] = (token, off)
         self.status.configure(text="正在关闭手机屏幕…" if off else "正在点亮手机屏幕…")
 
@@ -1260,7 +1366,9 @@ class MirrorDesk(Desktop, tk.Tk):
         def check():
             if self.panel_requests.get(serial) == (token, off):
                 self.panel_requests.pop(serial)
+                self.panel_off[serial] = not off
                 if self.option_serial == serial:
+                    self.screen_off.set(not off)
                     self.status.configure(text="未收到手机屏幕状态确认，请检查运行日志")
         apply()
 
@@ -1271,17 +1379,51 @@ class MirrorDesk(Desktop, tk.Tk):
         if pending and pending[1] != off:
             return
         self.panel_requests.pop(serial, None)
+        process._power_epoch = object()
         self.panel_off[serial] = off
         if self.option_serial == serial:
             self.screen_off.set(off)
             self.status.configure(text="手机已息屏，投屏继续" if off else "手机已亮屏")
+
+    def audio_video(self, serial):
+        if self.running(self.processes, serial):
+            return self.processes[serial]
+        return next((p for (key, _), p in self.app_windows.items()
+                     if key == serial and p.poll() is None and p not in self.stopping), None)
+
+    def sync_audio_video(self, serial):
+        if self.closing or not self.audio_video(serial):
+            self.stop_audio(serial)
+        elif self.audio_enabled.get(serial) and not self.running(self.audio_processes, serial):
+            self.queue_audio(serial)
+
+    def choose_audio(self, event=None):
+        idx = self.audio_choice.current()
+        if idx < 0:
+            return
+        mode = list(AUDIO_MODES)[idx]
+        self.config_data["audio_mode"] = mode
+        self.save_config()
+        serial = self.option_serial
+        self.log("已选择声音模式 · " + AUDIO_MODES[mode])
+        if self.audio.get() and self.audio_video(serial):
+            self.stop_audio(serial)
+            self.status.configure(text="正在切换声音模式…")
+            token = self.audio_pending[serial] = object()
+            def restart():
+                if (not self.closing and self.audio_pending.get(serial) is token
+                        and self.audio_enabled.get(serial) and self.audio_video(serial)):
+                    self.queue_audio(serial)
+            self.after(500, restart)
+        else:
+            self.status.configure(text="已保存声音模式 · " + AUDIO_MODES[mode] + "，开启转发声音后生效")
 
     def audio_changed(self):
         device = self.selected_device_silent()
         enabled = self.audio.get()
         if device:
             self.audio_enabled[device.serial] = enabled
-        if not device or not self.running(self.processes, device.serial):
+        if not device or not self.audio_video(device.serial):
             self.status.configure(text="开始投屏后声音将由电脑播放" if enabled else "投屏声音保留在手机上")
         elif enabled:
             self.queue_audio(device.serial)
@@ -1292,7 +1434,9 @@ class MirrorDesk(Desktop, tk.Tk):
     def queue_audio(self, serial):
         # Both scrcpy instances initialize ADB tunnels. Starting them together
         # may cross the video/audio handshakes. Wait for the first video frame.
-        video = self.processes[serial]
+        video = self.audio_video(serial)
+        if not video:
+            return
         request = object()
         self.audio_pending[serial] = request
         self.audio_enabled[serial] = True
@@ -1301,7 +1445,7 @@ class MirrorDesk(Desktop, tk.Tk):
         def ready(remaining=70):
             if self.audio_pending.get(serial) is not request:
                 return
-            if self.processes.get(serial) is not video or video.poll() is not None:
+            if self.audio_video(serial) is not video or video.poll() is not None:
                 self.audio_pending.pop(serial, None)
                 return
             if os.name == "nt" and not mirror_window.find_window(video):
@@ -1316,11 +1460,19 @@ class MirrorDesk(Desktop, tk.Tk):
         ready()
 
     def start_audio(self, serial, codec="opus"):
-        if self.running(self.audio_processes, serial) or not self.running(self.processes, serial):
+        if self.running(self.audio_processes, serial) or not self.audio_video(serial):
             return
+        mode = self.config_data.get("audio_mode")
+        if mode in ("raw", "winmm"):
+            codec = "raw"
+        elif mode == "aac" and codec == "opus":
+            codec = "aac"
+        source = "playback" if mode == "playback" else "output"
         command = [self.scrcpy, "--serial", serial, "--no-window", "--no-video",
-                   "--no-control", "--require-audio", "--audio-source=output",
+                   "--no-control", "--require-audio", f"--audio-source={source}",
                    "--audio-buffer=100", f"--audio-codec={codec}"]
+        if mode == "winmm":
+            command += ["--audio-output-buffer=40"]
         try:
             self.audio_processes[serial] = self.launch_scrcpy(command, serial, "声音")
         except OSError as exc:
@@ -1328,13 +1480,14 @@ class MirrorDesk(Desktop, tk.Tk):
             self.audio_failed(serial, "无法启动声音转发，请检查工具路径")
             return
         self.audio_enabled[serial] = True
-        self.status.configure(text="正在开启声音转发…" if codec == "opus" else "正在以 AAC 重试声音转发…")
+        self.log(f"正在开启声音转发 · {source} / {codec}")
+        self.status.configure(text=f"正在开启声音转发 · {codec.upper()}…")
         player = self.audio_processes[serial]
         def check():
             if self.audio_processes.get(serial) is player and player.poll() is None:
                 self.log(f"声音转发进程运行中 · {codec}")
                 if self.option_serial == serial:
-                    self.status.configure(text="声音转发已开启 · 电脑播放")
+                    self.status.configure(text="声音进程运行中 · 无声请在声音模式中选择 Windows 兼容")
         self.after(3500, check)
 
     def stop_audio(self, serial):
@@ -1357,12 +1510,15 @@ class MirrorDesk(Desktop, tk.Tk):
         if self.audio_processes.get(serial) is not player:
             return
         del self.audio_processes[serial]
-        if self.closing or not self.running(self.processes, serial) or not self.audio_enabled.get(serial):
+        if self.closing or not self.audio_video(serial) or not self.audio_enabled.get(serial):
             return
         if code and "--audio-codec=opus" in player.args:
             self.start_audio(serial, "aac")
             return
-        self.audio_failed(serial, "未能转发声音，请解锁手机后重试并查看运行日志")
+        if code and "--audio-codec=aac" in player.args:
+            self.start_audio(serial, "raw")
+            return
+        self.audio_failed(serial, "声音转发失败 · 需 Android 11+，请解锁后重试或切换声音模式")
 
     def fullscreen_changed(self):
         device = self.selected_device_silent()
@@ -1460,9 +1616,11 @@ class MirrorDesk(Desktop, tk.Tk):
         if not self.fullscreen.get():
             self.remember_video(device.serial, self.processes[device.serial], retry=32)
         self.projection_keys.sync()
+        video = self.processes[device.serial]
+        if isinstance(video.pid, int):
+            self.watch_power(device.serial, video)
         self.status.configure(text=f"正在投屏 · {device.model or device.serial}")
-        self.stop_audio(device.serial)
-        if self.audio.get():
+        if self.audio.get() and not self.running(self.audio_processes, device.serial):
             self.queue_audio(device.serial)
         self.remember_connection(device)
         self.update_device_row(device.serial)
@@ -1491,7 +1649,6 @@ class MirrorDesk(Desktop, tk.Tk):
         device = self.selected_device()
         if device and device.serial in self.processes:
             self.remember_video(device.serial, self.processes[device.serial])
-            self.stop_audio(device.serial)
             self.stopping.add(self.processes[device.serial])
             mirror_window.close_video(self.processes[device.serial])
             self.log("已停止投屏: " + device.serial)
@@ -1500,6 +1657,9 @@ class MirrorDesk(Desktop, tk.Tk):
 
     def stop_all_sessions(self):
         stopped = 0
+        self.record_wait.clear()
+        for key in list(self.audio_processes):
+            self.stop_audio(key)
         for process in list(self.app_windows.values()):
             if process.poll() is None:
                 self.stopping.add(process)
@@ -1548,7 +1708,11 @@ class MirrorDesk(Desktop, tk.Tk):
 
     def capture_screenshot(self, *, edit=False):
         device = self.selected_device()
-        if not device or device.state != "device" or device.serial in self.screenshot_jobs or "screenshot" in self.busy:
+        if not device or device.state != "device":
+            self.status.configure(text="截图需要已连接并授权的设备")
+            return
+        if device.serial in self.screenshot_jobs or "screenshot" in self.busy:
+            self.status.configure(text="截图正在处理中，请检查保存窗口")
             return
         self.screenshot_jobs.add(device.serial)
         self.set_action_busy("screenshot", True, "正在截图…")
@@ -1559,11 +1723,20 @@ class MirrorDesk(Desktop, tk.Tk):
 
         def work():
             try:
-                result = subprocess.run(command, capture_output=True, timeout=15,
-                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                data = result.stdout
-                if result.returncode or not data.startswith(b"\x89PNG\r\n\x1a\n") or not data.endswith(b"IEND\xaeB\x60\x82"):
-                    raise ValueError("没有收到完整的 PNG，请检查手机连接")
+                for attempt in range(2):
+                    try:
+                        result = subprocess.run(command, capture_output=True, timeout=10,
+                                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                        data = result.stdout
+                        if not result.returncode and data.startswith(b"\x89PNG\r\n\x1a\n") and data.endswith(b"IEND\xaeB\x60\x82"):
+                            break
+                        if attempt:
+                            raise ValueError("没有收到完整的 PNG，请检查手机连接")
+                    except subprocess.TimeoutExpired:
+                        if attempt:
+                            raise
+                    self.log("截图未就绪，稍后重试一次")
+                    time.sleep(.3)
             except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
                 result_queue.put((None, False, str(exc)))
                 return
@@ -1682,7 +1855,9 @@ class MirrorDesk(Desktop, tk.Tk):
             owner.attributes("-toolwindow", True)
         x, y = self.winfo_pointerxy()
         owner.geometry(f"1x1{x:+d}{y:+d}")
+        owner.attributes("-topmost", True)
         owner.deiconify()
+        owner.lift()
         owner.update_idletasks()
         try:
             while True:
@@ -1742,8 +1917,38 @@ class MirrorDesk(Desktop, tk.Tk):
 
     def record_screen(self):
         device = self.selected_device()
-        if not device or device.state != "device" or device.serial in self.recordings:
+        if not device or device.state != "device":
+            self.status.configure(text="录制需要已连接并授权的设备")
             return
+        if device.serial in self.recordings:
+            self.status.configure(text="正在保存上一段录制，请稍候")
+            return
+        serial = device.serial
+        if serial in self.record_wait:
+            self.record_wait.pop(serial)
+            self.status.configure(text="已取消等待录制")
+            self.update_actions()
+            return
+        video = self.audio_video(serial)
+        if video and isinstance(video.pid, int) and not mirror_window.find_window(video):
+            token = self.record_wait[serial] = object()
+            self.status.configure(text="等待投屏窗口就绪后开始录制，再点一次取消")
+            self.update_actions()
+            def wait(left=80):
+                if self.closing or self.record_wait.get(serial) is not token:
+                    return
+                if self.selected_device_silent() != device or video.poll() is not None or not left:
+                    self.record_wait.pop(serial)
+                    self.status.configure(text="已取消录制，设备已切换或投屏窗口未就绪")
+                    self.update_actions()
+                elif mirror_window.find_window(video):
+                    self.record_wait.pop(serial)
+                    self.record_screen()
+                else:
+                    self.after(150, wait, left-1)
+            self.after(150, wait)
+            return
+        self.status.configure(text="正在准备录制…")
         ext = self.record_format()
         name = self.capture_name(device, ext)
         folder = Path.home() / "Videos" / APP_NAME / "待保存"
@@ -1840,6 +2045,8 @@ class MirrorDesk(Desktop, tk.Tk):
             startup.wShowWindow = subprocess.SW_HIDE
         env = os.environ.copy()
         env["ADB"] = self.adb
+        if kind == "声音" and self.config_data.get("audio_mode") == "winmm":
+            env["SDL_AUDIO_DRIVER"] = "winmm"
         if command[0] == str(self.direct_client()) and "--prefer-text" in command:
             # Use the synchronous paste handler only with our desktop IME client.
             env["SCRCPY_SERVER_PATH"] = str(self.direct_client().with_name("scrcpy-server-ime"))
@@ -1875,6 +2082,7 @@ class MirrorDesk(Desktop, tk.Tk):
                 key = next((k for k, proc in self.app_windows.items() if proc is process), None)
                 if key is not None:
                     self.app_windows.pop(key)
+                    self.sync_audio_video(serial)
                     ok = not code or process in self.stopping
                     self.status.configure(text="应用窗口已关闭" if ok else "应用投屏失败，请检查手机是否支持副屏或查看运行日志")
                     self.update_actions()
@@ -1888,9 +2096,12 @@ class MirrorDesk(Desktop, tk.Tk):
                 sessions.pop(serial, None)
                 if kind == "投屏":
                     self.projection_keys.sync()
-                    self.stop_audio(serial)
+                    self.sync_audio_video(serial)
                     self.fullscreen_requests.pop(serial, None)
                     self.panel_requests.pop(serial, None)
+                    self.panel_off.pop(serial, None)
+                    if self.option_serial == serial:
+                        self.screen_off.set(False)
                     success = not code or process in self.stopping
                     self.status.configure(text="投屏已结束" if success else "投屏异常退出，请查看运行日志")
             self.stopping.discard(process)
@@ -1901,6 +2112,8 @@ class MirrorDesk(Desktop, tk.Tk):
                 self.recording_errors.pop(serial, None)
                 if verified and name:
                     self.save_recording(name, verified)
+                elif not self.closing:
+                    self.status.configure(text="录制未生成有效视频，请降低画质或关闭独立应用窗口后重试")
         if not self.closing:
             self.after(0, finish)
 

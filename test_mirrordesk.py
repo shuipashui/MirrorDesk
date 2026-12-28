@@ -58,21 +58,21 @@ class Connections(unittest.TestCase):
     def test_f4_single_double_and_slow_presses(self):
         keys = projection_keys.Presses()
         process = object()
-        self.assertIsNone(keys.feed(0, process))
+        self.assertEqual(keys.feed(0, process), (process, False))
         self.assertIsNone(keys.feed(.25, None))
         self.assertEqual(keys.feed(.29, process), (process, True))
         self.assertIsNone(keys.feed(.50, None))
-        self.assertIsNone(keys.feed(1, process))
+        self.assertEqual(keys.feed(1, process), (process, False))
         self.assertEqual(keys.feed(1.36, process), (process, False))
-        self.assertEqual(keys.feed(1.70, None), (process, False))
+        self.assertIsNone(keys.feed(1.70, None))
         self.assertIsNone(keys.feed(1.80, None))
 
     def test_f4_different_devices_do_not_make_a_double(self):
         keys = projection_keys.Presses()
         p, q = object(), object()
         keys.feed(0, p)
-        self.assertEqual(keys.feed(.12, q), (p, False))
-        self.assertEqual(keys.feed(.55, None), (q, False))
+        self.assertEqual(keys.feed(.12, q), (q, False))
+        self.assertIsNone(keys.feed(.55, None))
 
     def test_adb_output(self):
         devices = MirrorDesk.parse_adb_devices(
@@ -204,7 +204,12 @@ class DesktopTests(unittest.TestCase):
             self.assertIs(w.audio_processes["abc"], opus)
             w.audio_exited("abc", opus, 1)
             self.assertIn("--audio-codec=aac", launch.call_args.args[0])
+            raw = Mock(args=["--audio-codec=raw"])
+            raw.poll.return_value = None
+            launch.side_effect = [raw]
             w.audio_exited("abc", aac, 1)
+            self.assertIn("--audio-codec=raw", launch.call_args.args[0])
+            w.audio_exited("abc", raw, 1)
             self.assertFalse(w.audio.get())
             self.assertFalse(w.audio_processes)
             self.assertIs(w.processes["abc"], video)
@@ -395,7 +400,7 @@ class DesktopTests(unittest.TestCase):
                 controls = list(widgets(win))
                 edit = next(x for x in controls if isinstance(x, app.ttk.Entry))
                 tree = next(x for x in controls if isinstance(x, app.ttk.Treeview))
-                button = next(x for x in controls if isinstance(x, app.ttk.Button) and x.cget("text") == "打开窗口")
+                button = next(x for x in controls if isinstance(x, app.ttk.Button) and x.cget("text") == "独立窗口")
                 self.assertEqual(len(tree.get_children()), 2)
                 edit.insert(0, "unknown")
                 self.assertTrue(button.instate(["disabled"]))
@@ -478,10 +483,10 @@ class DesktopTests(unittest.TestCase):
             complete(0, "")
             self.assertIn("未能执行“暂停”", w.status.cget("text"))
 
-    def test_low_latency_profile_preserves_balanced_default(self):
+    def test_low_latency_profile_preserves_auto_default(self):
         w = self.ui
         original = w.preset.get()
-        self.assertTrue(original.startswith("均衡"))
+        self.assertTrue(original.startswith("自动"))
         try:
             for preset, size, fps, rate in zip(PRESETS, ["1280", "1280", "1920"], ["30", "60", "60"], ["4M", "5M", "8M"]):
                 w.preset.set(preset)
@@ -1001,6 +1006,30 @@ class DesktopTests(unittest.TestCase):
         w.sidebar_switch.invoke()
         self.assertTrue(w.sidebar_enabled.get())
         self.assertIsNone(bar.timer)
+
+    def test_audio_selection(self):
+        w = self.ui
+        original = w.audio_choice.current()
+        try:
+            for i, mode in enumerate(app.AUDIO_MODES):
+                w.audio_choice.current(i)
+                w.audio_choice.event_generate("<<ComboboxSelected>>")
+                w.update()
+                self.assertEqual(w.config_data.get("audio_mode"), mode)
+        finally:
+            w.audio_choice.current(original)
+            w.config_data.pop("audio_mode", None)
+
+    def test_hid_no_hover_exclusion(self):
+        w = self.ui
+        original = w.control_mode.get()
+        try:
+            w.control_mode.set("HID")
+            self.assertNotIn("--no-mouse-hover", w.build_command(self.phone))
+            w.control_mode.set("系统 API")
+            self.assertIn("--no-mouse-hover", w.build_command(self.phone))
+        finally:
+            w.control_mode.set(original)
 
     def test_main_layout(self):
         w = self.ui

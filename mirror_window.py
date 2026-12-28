@@ -35,6 +35,10 @@ if os.name == "nt":
     user.SetParent.restype = wt.HWND
     user.GetParent.argtypes = [wt.HWND]
     user.GetParent.restype = wt.HWND
+    user.ScreenToClient.argtypes = [wt.HWND, ct.POINTER(wt.POINT)]
+    user.GetAsyncKeyState.restype = ct.c_short
+    user.WindowFromPoint.argtypes = [wt.POINT]
+    user.WindowFromPoint.restype = wt.HWND
     user.GetClientRect.argtypes = [wt.HWND, ct.POINTER(wt.RECT)]
     user.SetWindowLongW.argtypes = [wt.HWND, ct.c_int, wt.LONG]
     user.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ct.c_int, ct.c_int, ct.c_int, ct.c_int, wt.UINT]
@@ -375,6 +379,19 @@ def set_screen_off(process, off):
         return False
     # Left Alt+O blanks only the panel. Left Alt+Shift+O restores it.
     return _shortcut(hwnd, [0x12, 0x4F] if off else [0x12, 0x10, 0x4F])
+
+
+def video_click(process):
+    """Check only a pressed left button inside our foreground video client."""
+    if os.name != "nt" or not user.GetAsyncKeyState(1) & 0x8000:
+        return False
+    hwnd = find_window(process)
+    if not foreground(hwnd):
+        return False
+    pt, rect = wt.POINT(), wt.RECT()
+    return bool(user.GetCursorPos(ct.byref(pt)) and user.WindowFromPoint(pt) == hwnd
+                and user.ScreenToClient(hwnd, ct.byref(pt)) and user.GetClientRect(hwnd, ct.byref(rect))
+                and 0 <= pt.x < rect.right and 0 <= pt.y < rect.bottom)
 
 
 def watch_escape(process, log):

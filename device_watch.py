@@ -20,6 +20,19 @@ def request_service(stream, request):
         raise OSError("ADB service unavailable")
 
 
+def local_devices():
+    """Use the running default ADB server when possible, avoiding a process per refresh."""
+    if any(os.environ.get(key) for key in ("ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS", "ANDROID_ADB_SERVER_PORT")):
+        return None
+    try:
+        with socket.create_connection(("127.0.0.1", 5037), timeout=.25) as stream:
+            request_service(stream, b"host:devices-l")
+            length = int(read_exact(stream, 4), 16)
+            return read_exact(stream, length).decode("utf-8", errors="replace")
+    except (OSError, EOFError, ValueError):
+        return None
+
+
 def read_status(serial, query):
     """Read a small, fixed status query via the local server without launching adb.exe."""
     with socket.create_connection(("127.0.0.1", 5037), timeout=2) as stream:

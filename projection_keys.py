@@ -18,17 +18,15 @@ class Presses:
         self.first = None
 
     def feed(self, now, pressed):
-        if self.first is not None:
-            target, deadline = self.first
-            if pressed and now <= deadline and pressed is target:
+        if pressed is None:
+            if self.first and now >= self.first[1]:
                 self.first = None
-                return target, True
-            if now >= deadline or pressed:
-                self.first = (pressed, now + DOUBLE_SECONDS) if pressed else None
-                return target, False
-        elif pressed:
-            self.first = (pressed, now + DOUBLE_SECONDS)
-        return None
+            return None
+        if self.first and self.first[0] is pressed and now <= self.first[1]:
+            self.first = None
+            return pressed, True
+        self.first = (pressed, now + DOUBLE_SECONDS)
+        return pressed, False
 
 
 class ProjectionKeys:
@@ -103,7 +101,11 @@ class ProjectionKeys:
                     presses = Presses()
                 while user.PeekMessageW(ct.byref(msg), None, 0x0312, 0x0312, 1):
                     if registered and msg.wParam == F4_ID:
-                        result = presses.feed(time.monotonic(), focused or targets[0])
+                        target = focused or targets[0]
+                        # The first key may already have minimized the previously focused window.
+                        if not focused and presses.first and presses.first[0] in targets and time.monotonic() <= presses.first[1]:
+                            target = presses.first[0]
+                        result = presses.feed(time.monotonic(), target)
                         if result:
                             self.events.put(result)
                 result = presses.feed(time.monotonic(), None)
@@ -136,7 +138,7 @@ class ProjectionKeys:
             else:
                 self.apply(*event)
         if not self.stop.is_set():
-            self.timer = self.app.after(70 if self.targets else 450, self.dispatch)
+            self.timer = self.app.after(15 if self.targets else 150, self.dispatch)
 
     def apply(self, process, double):
         if process not in self.targets or process.poll() is not None or self.pending:

@@ -4,11 +4,12 @@ import re
 import subprocess
 import threading
 import tkinter as tk
-from tkinter import ttk
+from tkinter import ttk, messagebox
 
 import mirror_window
 
 
+WECHAT = "com.tencent.mm"
 PACKAGE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+")
 
 
@@ -47,11 +48,12 @@ def command(app, serial, package, label, sdk):
     uhid = mode == "phone" and sdk >= 35
     direct = (uhid or mode == "pc") and app.direct_client().is_file()
     args = [str(app.direct_client()) if direct else app.scrcpy, "--serial", serial,
-            "--window-title", "MirrorDesk · " + label, "--new-display=900x1500/340",
-            "--start-app=" + package, "--flex-display", "--no-vd-system-decorations",
+            "--window-title", "MirrorDesk · " + label, "--new-display", "--render-fit=letterbox",
+            "--start-app=" + package, "--no-vd-system-decorations",
             "--no-audio", "--no-power-on", "--no-clipboard-autosync", "--display-ime-policy=local",
-            "--max-fps=60", "--video-bit-rate=6M", "--mouse=sdk",
+            "--max-size=1600", "--max-fps=60", "--video-bit-rate=7M", "--mouse=sdk",
             "--keyboard=uhid" if uhid else "--keyboard=sdk"]
+    args.append("--no-mouse-hover")
     if mode == "pc":
         args.append("--prefer-text")
     return args
@@ -71,8 +73,94 @@ def launch(app, serial, package, label, sdk):
     args = command(app, serial, package, label, sdk)
     proc = app.launch_scrcpy(args, serial, "应用投屏")
     app.app_windows[key] = proc
+    app.sync_audio_video(serial)
     app.status.configure(text=f"正在打开独立窗口 · {label}")
     app.update_actions()
+
+
+def wechat_state(text):
+    """Only report display and protection metadata, never window titles or content."""
+    focus = re.search(r"(?m)^\s*mCurrentFocus=Window\{([^ }]+)[^\n]*?\bcom\.tencent\.mm/", text)
+    candidates = []
+    for block in re.split(r"(?m)^\s*Window #\d+ Window\{", text)[1:]:
+        title = block.split("\n", 1)[0]
+        if "com.tencent.mm/" not in title:
+            continue
+        display = re.search(r"\bmDisplayId=(\d+)", block)
+        if not display:
+            continue
+        focused = bool(focus and title.startswith(focus[1] + " "))
+        visible = bool(re.search(r"\b(?:isVisible|isOnScreen|isReadyForDisplay\(\))=true", block))
+        if not (focused or visible):
+            continue
+        secure = bool(re.search(r"\b(?:isSecure|mSecure)=true|\bSECURE\b", block))
+        candidates.append((focused, int(display[1]), secure))
+    if not candidates:
+        return "未确认微信前台窗口，请在手机主屏打开微信后重试"
+    focused, display, secure = max(candidates)
+    if display:
+        return f"微信仍在副屏 {display}，保存内容后可选择「重启微信」"
+    if secure:
+        return "微信主屏窗口标记为受保护，系统可能限制投屏"
+    return "微信位于主屏，未检测到明确保护标记。若仍黑屏，请对比手机本机截图"
+
+
+def check_wechat(app, serial, video):
+    if app.closing or app.processes.get(serial) is not video or video.poll() is not None:
+        return
+    def work():
+        try:
+            info = subprocess.check_output([app.adb, "-s", serial, "shell", "dumpsys", "window", "windows"],
+                    timeout=6, stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            result = wechat_state(info.decode("utf-8", "replace"))
+        except (OSError, subprocess.SubprocessError):
+            result = "无法读取窗口状态，请检查手机连接"
+        def report():
+            if app.processes.get(serial) is video and video.poll() is None:
+                app.log("微信窗口检查 · " + result)
+                if app.option_serial == serial:
+                    app.status.configure(text=result)
+        if not app.closing:
+            app.after(0, report)
+    threading.Thread(target=work, daemon=True).start()
+
+
+def open_primary(app, serial, package, attempts=50, *, restart=False):
+    """Only a confirmed WeChat restart may stop a running app."""
+    if restart and package != WECHAT:
+        raise ValueError("重启操作仅用于微信")
+    device = app.selected_device_silent()
+    if not device or device.state != "device" or device.serial != serial or not PACKAGE.fullmatch(package):
+        raise ValueError("设备或应用无效，请刷新后再试。")
+    previous = app.app_windows.get((serial, package))
+    if previous and previous.poll() is None:
+        if not attempts:
+            app.status.configure(text="请关闭该应用的独立窗口后再试")
+            return
+        if previous not in app.stopping:
+            app.stopping.add(previous)
+            mirror_window.close_video(previous)
+        def retry():
+            if not app.closing and app.selected_device_silent() == device:
+                open_primary(app, serial, package, attempts-1, restart=restart)
+        app.after(100, retry)
+        return
+    if not app.running(app.processes, serial):
+        app.start_mirror()
+    if not app.running(app.processes, serial):
+        return
+    app.bring_back_video()
+    video = app.processes.get(serial)
+    def done(code, output):
+        if not app.closing and app.option_serial == serial:
+            failed = code or "Error" in output or "Exception" in output
+            app.status.configure(text="无法在主屏打开，请解锁手机后手动打开应用" if failed else "已请求在手机主屏打开应用")
+            if not failed and package == WECHAT and video:
+                app.after(1800, check_wechat, app, serial, video)
+    options = ["-S", "--user", "current"] if restart else []
+    app.run_device_command(device, ["shell", "am", "start", "--display", "0", *options, "-a",
+                            "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER",
+                            "-p", package], callback=done, timeout=8)
 
 
 def picker(app):
@@ -94,7 +182,7 @@ def picker(app):
     top.pack(fill="x")
     ttk.Label(top, text="应用投屏", style="Title.TLabel").pack(side="left")
     ttk.Label(top, text=device.model or "Android", style="Sub.TLabel").pack(side="right")
-    ttk.Label(body, text="在电脑独立开窗。部分应用只支持一个窗口，可能从手机移到电脑。",
+    ttk.Label(body, text="微信双击默认在主屏打开。黑屏时可选「重启微信」，请先保存内容。",
               style="Sub.TLabel").pack(anchor="w", pady=(p(4), p(12)))
     search = ttk.Frame(body)
     search.pack(fill="x")
@@ -115,7 +203,7 @@ def picker(app):
     tree.pack(fill="both", expand=True)
     bottom = ttk.Frame(body)
     bottom.pack(fill="x")
-    note = ttk.Label(bottom, style="Sub.TLabel", wraplength=p(320))
+    note = ttk.Label(bottom, style="Sub.TLabel", wraplength=p(232))
     note.pack(side="left", fill="x", expand=True)
     items = {}
     sdk = None
@@ -135,15 +223,29 @@ def picker(app):
             tree.selection_set(matches[0])
             tree.focus(matches[0])
         open_btn.configure(state="normal" if matches else "disabled")
+        primary_btn.configure(state="normal" if matches else "disabled")
         if sdk:
             note.configure(text=f"{len(matches)} 个应用 · 双击打开" if matches else "没有匹配的应用")
 
-    def start(_event=None):
+    def selected(*_):
+        if tree.selection() == (WECHAT,):
+            restart_btn.pack(side="right", padx=p(2))
+        else:
+            restart_btn.pack_forget()
+
+    def start(_event=None, primary=False, independent=False, restart=False):
         selected = tree.selection()
         if selected:
             pkg = selected[0]
             try:
-                launch(app, serial, pkg, items[pkg][0], sdk)
+                if restart and (pkg != WECHAT or not messagebox.askyesno("重启微信",
+                        "将停止手机上的微信，再在主屏打开。通话会中断，未保存内容可能丢失。继续吗？",
+                        parent=win, default="no")):
+                    return
+                if primary or (pkg == WECHAT and not independent):
+                    open_primary(app, serial, pkg, restart=restart)
+                else:
+                    launch(app, serial, pkg, items[pkg][0], sdk)
             except (ValueError, OSError) as exc:
                 note.configure(text=str(exc))
                 return
@@ -182,11 +284,15 @@ def picker(app):
 
     refresh = app.make_button(search, "刷新", reload_apps)
     refresh.pack(side="right", padx=(p(7), 0))
-    open_btn = app.make_button(bottom, "打开窗口", start, style="Primary.TButton")
+    open_btn = app.make_button(bottom, "独立窗口", lambda: start(independent=True), style="Primary.TButton")
     open_btn.pack(side="right")
+    primary_btn = app.make_button(bottom, "主屏打开", lambda: start(primary=True))
+    primary_btn.pack(side="right", padx=p(5))
+    restart_btn = app.make_button(bottom, "重启微信", lambda: start(restart=True))
+    tree.bind("<<TreeviewSelect>>", selected)
     query.trace_add("write", show)
     tree.bind("<Double-1>", lambda e: start() if tree.identify_row(e.y) else None)
     win.bind("<Return>", start)
-    app.center_window(win, 548, 493)
+    app.center_window(win, 610, 493)
     entry.focus_set()
     reload_apps()

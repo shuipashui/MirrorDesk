@@ -16,7 +16,9 @@ SOFT = "#f3f7fc"
 WHITE = "#ffffff"
 FONT = "Microsoft YaHei UI"
 STATES = {"device": "已连接", "unauthorized": "待授权", "offline": "离线"}
-PRESETS = ("流畅  720p", "低延迟 60帧", "均衡  1080p", "清晰  原画")
+PRESETS = ("流畅  720p", "低延迟 60帧", "均衡  1080p", "清晰  原画", "自动")
+AUDIO_MODES = {"auto": "自动", "raw": "PCM 兼容", "winmm": "Windows 兼容",
+               "playback": "应用播放 13+", "aac": "AAC"}
 KEYBOARD_MODES = {
     "phone": "手机输入法选字",
     "pc": "电脑输入法选字",
@@ -135,7 +137,7 @@ class Desktop:
         self.audio = tk.BooleanVar(value=False)
         self.screen_off = tk.BooleanVar()
         self.fullscreen = tk.BooleanVar()
-        self.preset = tk.StringVar(value=PRESETS[2])
+        self.preset = tk.StringVar(value=PRESETS[-1])
         self.control_mode = tk.StringVar(value="HID 兼容模式" if self.config_data.get("hid_mouse") is True
                                          else "系统 API（默认）")
         mode = self.config_data.get("direct_keyboard")
@@ -240,6 +242,12 @@ class Desktop:
         quality = ttk.Frame(controls)
         quality.pack(fill="x")
         ttk.Label(quality, text="投屏画质", style="Section.TLabel").pack(side="left")
+        self.audio_choice = ttk.Combobox(quality, state="readonly", width=14, values=list(AUDIO_MODES.values()))
+        mode = self.config_data.get("audio_mode", "auto")
+        self.audio_choice.set(AUDIO_MODES.get(mode, "自动") if isinstance(mode, str) else "自动")
+        self.audio_choice.pack(side="right")
+        self.audio_choice.bind("<<ComboboxSelected>>", self.choose_audio)
+        ttk.Label(quality, text="声音模式").pack(side="right", padx=p(6))
         self.quality_note = ttk.Label(quality, style="Sub.TLabel")
         self.quality_note.pack(side="right")
         segment = ttk.Frame(controls)
@@ -260,6 +268,10 @@ class Desktop:
             toggles.columnconfigure(i, weight=1, uniform="options")
             switch = Switch(toggles, text, variable, callback)
             switch.grid(row=0, column=i, sticky="w")
+            if i == 0:
+                switch.bind("<Button-3>", lambda _: self.audio_choice.event_generate("<Down>"))
+            if i == 1:
+                switch.bind("<Button-3>", lambda _: self.wake_selected())
             self.projection_switches.append(switch)
         self.summary = ttk.Frame(right)
         self.summary.pack(fill="both", expand=True, pady=(0, p(14)))
@@ -529,7 +541,7 @@ class Desktop:
             self.restore_action.pack(side="right", before=self.device_title, padx=self.px(6))
         elif not mirror:
             self.restore_action.pack_forget()
-        self.quality_note.configure(text="更改后下次投屏生效" if mirror else "")
+        self.quality_note.configure(text="下次生效" if mirror else "")
         buttons = self.quick_buttons
         if getattr(self, "utilities_window", None) and self.utilities_window.winfo_exists():
             if self.utility_target != d:
@@ -546,10 +558,10 @@ class Desktop:
         self.main_action.configure(text="停止投屏" if mirror else "开始投屏",
                                    style="Stop.TButton" if mirror else "Primary.TButton",
                                    state="normal" if ready or mirror else "disabled")
-        self.capture_action.configure(state="normal" if ready and "screenshot" not in self.busy else "disabled")
+        self.capture_action.configure(text="截图中…" if "screenshot" in self.busy else "截图", state="normal" if ready and "screenshot" not in self.busy else "disabled")
         finalizing = bool(d and d.serial in self.recordings and (
             not record or self.recordings[d.serial] in self.stopping))
-        self.record_action.configure(text="保存中…" if finalizing else "停止录制" if record else "录制",
+        self.record_action.configure(text="保存中…" if finalizing else "停止录制" if record else "取消等待" if d and d.serial in self.record_wait else "录制",
                                      style="Stop.TButton" if record else "TButton",
                                      state="normal" if (ready or record) and not finalizing else "disabled")
         page = self.projection_keys.page

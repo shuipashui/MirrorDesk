@@ -17,8 +17,17 @@ def credentials():
 def qr_pixels(service, password):
     import cv2
     payload = f"WIFI:T:ADB;S:{service};P:{password};;"
-    image = cv2.QRCodeEncoder_create().encode(payload)
-    return cv2.copyMakeBorder(image, 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=255)
+    # Some masks are hard for a detector to locate. Keep the same payload.
+    detector = cv2.QRCodeDetector()
+    for level in (0, 1, 2, 3):
+        params = cv2.QRCodeEncoder_Params()
+        params.correction_level = level
+        image = cv2.QRCodeEncoder_create(params).encode(payload)
+        bordered = cv2.copyMakeBorder(image, 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=255)
+        preview = cv2.resize(bordered, None, fx=7, fy=7, interpolation=cv2.INTER_NEAREST)
+        if detector.detectAndDecode(preview)[0] == payload:
+            return bordered
+    raise ValueError("二维码自检失败，请刷新")
 
 
 def services(output, kind):
