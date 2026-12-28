@@ -154,6 +154,105 @@ class DesktopTests(unittest.TestCase):
         self.ui.panel_off.clear()
         self.ui.panel_requests.clear()
 
+    def test_power_and_recents_are_scoped_and_single(self):
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        video = Mock()
+        video.poll.return_value = None
+        with patch.dict(w.processes, abc=video), patch.object(w, "run_device_command") as send, \
+             patch.object(app.mirror_window, "phone_key", return_value=True) as key:
+            w.power_key(expected=Mock())
+            send.assert_not_called()
+            w.power_key()
+            self.assertEqual(send.call_args.args[1], ["shell", "input", "keyevent", "KEYCODE_POWER"])
+            w.power_key(long=True)
+            self.assertEqual(send.call_args.args[1][-2:], ["--longpress", "KEYCODE_POWER"])
+            w.send_keyevent(187)
+            w.send_keyevent(187)
+            key.assert_called_once_with(video, 187)
+
+    def test_long_power_press_does_not_toggle_again_on_release(self):
+        bar = self.ui.sidebar
+        index = next(i for i, action in enumerate(bar.actions) if action[0] == "power")
+        event = Mock(num=1)
+        event.widget.winfo_pointerxy.return_value = (20, 20)
+        event.widget.winfo_containing.return_value = event.widget
+        with patch.object(bar.app, "after") as timer, patch.object(bar.app, "power_key") as power, \
+             patch.object(bar, "invoke") as action, patch.object(bar, "target", Mock()):
+            bar.press(index, event)
+            timer.call_args.args[1]()
+            bar.release(index, event)
+            power.assert_called_once_with(long=True, expected=bar.target)
+            action.assert_not_called()
+
+    def test_sidebar_release_requires_matching_press(self):
+        bar = self.ui.sidebar
+        event = Mock(x=1, y=1, num=1)
+        event.widget.winfo_width.return_value = 32
+        event.widget.winfo_height.return_value = 39
+        with patch.object(bar, "invoke") as action:
+            bar.release(0, event)
+            bar.press(0, event)
+            bar.release(len(bar.actions)-1, event)
+            action.assert_not_called()
+            bar.press(2, event)
+            bar.release(2, event)
+            bar.release(2, event)
+            action.assert_called_once_with(2, edit=False)
+
+    def test_uninstall_uses_current_user_and_confirmation(self):
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        with patch.object(app.threading, "Thread") as thread, \
+             patch.object(app.CommandRunner, "run", side_effect=[(0, "10"), (0, "package:com.test.chat\npackage:bad;cmd")]), \
+             patch.object(app.app_projection, "fetch_apps", return_value=(34, {"com.test.chat": ("Chat", False)})), \
+             patch.object(w, "run_device_command") as run, patch.object(app.messagebox, "askyesno", return_value=False) as ask:
+            thread.return_value.start.side_effect = lambda: thread.call_args.kwargs["target"]()
+            w.open_uninstall_dialog()
+            w.update()
+            dialog = w.dialogs["uninstall", "abc"]
+            try:
+                body = dialog.winfo_children()[0]
+                table = next(b for b in body.winfo_children() if isinstance(b, app.ttk.Treeview))
+                button = next(b for f in body.winfo_children() for b in f.winfo_children()
+                              if isinstance(b, app.ttk.Button) and b.cget("text") == "卸载所选应用")
+                self.assertEqual(table.get_children(), ("com.test.chat",))
+                table.selection_set("com.test.chat")
+                w.update()
+                button.invoke()
+                run.assert_not_called()
+                ask.return_value = True
+                button.invoke()
+                self.assertEqual(run.call_args.args[1], ["shell", "pm", "uninstall", "--user", "10", "com.test.chat"])
+                run.call_args.args[4](0, "Success")
+                self.assertEqual(table.get_children(), ())
+            finally:
+                dialog.destroy()
+
+    def test_shell_output_and_history(self):
+        import io
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        with patch.object(app.threading, "Thread") as thread, patch.object(app.subprocess, "Popen") as popen:
+            thread.return_value.start.side_effect = lambda: thread.call_args.kwargs["target"]()
+            popen.return_value.stdout = io.BytesIO("中文\n".encode())
+            popen.return_value.wait.return_value = 0
+            w.open_shell()
+            dialog = w.dialogs["shell", "abc"]
+            try:
+                body = dialog.winfo_children()[0]
+                widgets = [b for f in body.winfo_children() for b in f.winfo_children()]
+                command = next(b for b in widgets if isinstance(b, app.ttk.Combobox))
+                run = next(b for b in widgets if isinstance(b, app.ttk.Button) and b.cget("text") == "执行")
+                output = next(b for b in body.winfo_children() if isinstance(b, tk.Text))
+                command.set("wm size")
+                run.invoke()
+                self.assertEqual(popen.call_args.args[0][-4:], ["-s", "abc", "shell", "wm size"])
+                self.assertIn("中文", output.get("1.0", "end"))
+                self.assertEqual(command.cget("values")[0], "wm size")
+            finally:
+                dialog.destroy()
+
     def test_unauthorized_and_disconnect(self):
         w = self.ui
         for devices in ([Device("abc", "unauthorized")], [self.phone], []):
@@ -834,7 +933,13 @@ class DesktopTests(unittest.TestCase):
             page = web_view.WebView(w, Mock(), 123, Mock())
             try:
                 embedded.return_value.mount.assert_called_once_with(page.slot)
-                self.assertEqual(len(page.toolbar_buttons), 11)
+                self.assertEqual(len(page.toolbar_buttons), 12)
+                with patch.object(w, "save_config") as save:
+                    page.set_color("#181a1e")
+                    self.assertEqual(page.slot.cget("bg"), "#181a1e")
+                    self.assertEqual(w.config_data["web_background"], "#181a1e")
+                    save.assert_called_once()
+                    page.set_color("#ffffff")
                 self.assertTrue(all(b.winfo_ismapped() for b in page.toolbar_buttons))
                 page.toggle_fit()
                 self.assertFalse(page.trim)

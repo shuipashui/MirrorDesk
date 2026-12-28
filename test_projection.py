@@ -317,9 +317,21 @@ class AppWindows(unittest.TestCase):
         projection.open_primary(self.ui, "abc", projection.WECHAT)
         for _ in range(2):
             self.ui.run_device_command.call_args.kwargs["callback"](1, "Error: unable to resolve Intent")
-        self.assertEqual(self.ui.run_device_command.call_count, 2)
+        self.assertEqual(self.ui.run_device_command.call_count, 3)
         cmd = self.ui.run_device_command.call_args.args[1]
         self.assertIn("com.tencent.mm/.ui.LauncherUI", cmd)
+        self.assertNotIn("-S", cmd)
+
+    def test_primary_resolves_other_apps_on_failure(self):
+        self.ui.running.return_value = True
+        self.ui.option_serial = "abc"
+        projection.open_primary(self.ui, "abc", "com.example.chat")
+        send = self.ui.run_device_command
+        send.call_args.kwargs["callback"](1, "Error: unable to resolve Intent")
+        self.assertIn("resolve-activity", send.call_args.args[1])
+        send.call_args.kwargs["callback"](0, "com.example.chat/.Home")
+        cmd = send.call_args.args[1]
+        self.assertEqual(cmd[-2:], ["-n", "com.example.chat/.Home"])
         self.assertNotIn("-S", cmd)
 
     def test_wechat_restart_is_explicit(self):

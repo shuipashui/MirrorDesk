@@ -12,6 +12,7 @@ import ipaddress
 import posixpath
 from desktop import Desktop, Switch, FONT, BLUE, SLATE, AUDIO_MODES
 import mirror_window
+import app_projection
 import wireless_qr
 import shot_editor
 from device_watch import DeviceWatch, read_status, local_devices, wait_panel_gesture
@@ -188,10 +189,10 @@ def decode_output(value):
 def auto_profile(width, height, wireless):
     # Long edge is an encoder limit. Preserve extra source pixels for downscaling.
     edge = max(width, height)
-    limit = 1600 if edge < 1500 else 1920 if edge < 1900 else 2400 if edge < 2560 else 2880
+    limit = 1440 if edge < 1500 else 1600 if edge < 1900 else 1920
     if wireless:
         limit = min(limit, 1600)
-    rate = 6 if wireless else (9 if limit <= 1920 else 12 if limit <= 2400 else 16)
+    rate = 6 if wireless else (8 if limit <= 1600 else 10)
     return ["--max-size", str(limit), "--max-fps", "60", "--video-bit-rate", f"{rate}M"]
 
 
@@ -1599,6 +1600,7 @@ class MirrorDesk(Desktop, tk.Tk):
         target = self.fullscreen.get()
         if device:
             self.fullscreen_enabled[device.serial] = target
+            self.log("请求进入全屏" if target else "请求退出全屏")
         if not device or not self.running(self.processes, device.serial):
             self.status.configure(text="下次投屏将全屏显示，按 Esc 退出" if target else "下次投屏将以窗口显示")
             return
@@ -1639,6 +1641,7 @@ class MirrorDesk(Desktop, tk.Tk):
         if serial not in self.fullscreen_requests and self.running(self.processes, serial):
             state = mirror_window.fullscreen_state(mirror_window.find_window(self.processes[serial]))
             if state is not None and self.fullscreen.get() != state:
+                self.log("投屏窗口进入全屏" if state else "投屏窗口退出全屏")
                 self.fullscreen_enabled[serial] = state
                 self.fullscreen.set(state)
         self.after(700, self.sync_fullscreen)
@@ -2172,6 +2175,9 @@ class MirrorDesk(Desktop, tk.Tk):
                     self.projection_keys.sync()
                     self.sync_audio_video(serial)
                     self.fullscreen_requests.pop(serial, None)
+                    self.fullscreen_enabled.pop(serial, None)
+                    if self.option_serial == serial:
+                        self.fullscreen.set(False)
                     self.panel_requests.pop(serial, None)
                     self.panel_off.pop(serial, None)
                     if self.option_serial == serial:
@@ -2400,9 +2406,33 @@ class MirrorDesk(Desktop, tk.Tk):
         report(f"正在执行“{name}”…")
         self.run_device_command(device, ["shell", *PHONE_ACTIONS[name]], callback=complete)
 
+    def power_key(self, long=False, expected=None):
+        device = self.selected_device_silent()
+        if not device or device.state != "device":
+            return
+        serial = device.serial
+        video = self.processes.get(serial)
+        if not video or video.poll() is not None or (expected is not None and video is not expected):
+            return
+        if self.panel_off.get(serial):
+            if not long:
+                self.wake_phone(serial, video)
+                return
+            self.request_panel(serial, video, False)
+        args = ["shell", "input", "keyevent"]
+        if long:
+            args.append("--longpress")
+        self.run_device_command(device, args + ["KEYCODE_POWER"], timeout=5)
+
     def send_keyevent(self, keycode):
         device = self.selected_device()
         if device and device.state == "device" and self.running(self.processes, device.serial):
+            video = self.processes[device.serial]
+            if keycode == 187:
+                now = time.monotonic()
+                if now - vars(video).get("_last_recents", -1) < .4:
+                    return
+                video._last_recents = now
             if mirror_window.phone_key(self.processes[device.serial], keycode):
                 return
         labels = {3: "主页", 4: "返回", 187: "多任务"}
@@ -2422,6 +2452,12 @@ class MirrorDesk(Desktop, tk.Tk):
         if not device or not self.running(self.processes, device.serial):
             self.status.configure(text="请先开始投屏，再切换全屏")
             return
+        if device.serial in self.fullscreen_requests:
+            return
+        now = time.monotonic()
+        if now - self.__dict__.get("_fullscreen_time", -1) < .35:
+            return
+        self._fullscreen_time = now
         self.fullscreen.set(not self.fullscreen.get())
         self.fullscreen_changed()
 
@@ -2893,29 +2929,128 @@ class MirrorDesk(Desktop, tk.Tk):
         dialog = self.new_dialog(("uninstall", device.serial))
         if dialog is None:
             return
-        dialog.title("卸载 Android 应用 · " + device.serial); dialog.resizable(False, False); dialog.transient(self)
-        body = ttk.Frame(dialog, padding=16); body.pack(fill="both", expand=True)
-        ttk.Label(body, text="应用包名", style="Section.TLabel").pack(anchor="w")
-        package = ttk.Entry(body, width=42); package.pack(fill="x", pady=(6, 8))
-        result = ttk.Label(body, text="", style="Sub.TLabel", wraplength=self.px(380)); result.pack(anchor="w")
-        button = ttk.Button(body, text="卸载")
-        button.pack(anchor="w", pady=(10, 0))
+        dialog.title("卸载应用 · " + (device.model or device.serial))
+        dialog.transient(self)
+        self.center_window(dialog, 660, 510)
+        body = ttk.Frame(dialog, padding=16)
+        body.pack(fill="both", expand=True)
+        header = ttk.Frame(body)
+        header.pack(fill="x")
+        ttk.Label(header, text="第三方应用", style="Section.TLabel").pack(side="left")
+        refresh = ttk.Button(header, text="刷新")
+        refresh.pack(side="right")
+        query = tk.StringVar(master=dialog)
+        search = ttk.Entry(header, textvariable=query)
+        search.pack(side="right", padx=8, expand=True, fill="x")
+        footer = ttk.Frame(body)
+        footer.pack(side="bottom", fill="x")
+        button = ttk.Button(footer, text="卸载所选应用", state="disabled")
+        button.pack(side="right")
+        result = ttk.Label(footer, style="Sub.TLabel", wraplength=self.px(420))
+        result.pack(side="left")
+        table = ttk.Treeview(body, columns=("app", "id"), show="headings", selectmode="browse")
+        table.heading("app", text="应用名称")
+        table.heading("id", text="包名")
+        table.column("app", width=self.px(180))
+        table.column("id", width=self.px(350))
+        scroll = ttk.Scrollbar(body, command=table.yview)
+        scroll.pack(side="right", fill="y", pady=12)
+        table.configure(yscrollcommand=scroll.set)
+        table.pack(fill="both", expand=True, pady=12)
+        packages = {}
+        user = None
+        busy = False
+
+        def selected(*_):
+            button.configure(state="normal" if not busy and table.selection() else "disabled")
+
+        def show(*_):
+            table.delete(*table.get_children())
+            key = query.get().strip().casefold()
+            for pkg, label in sorted(packages.items(), key=lambda item: item[1].casefold()):
+                if key in (label + " " + pkg).casefold():
+                    table.insert("", "end", iid=pkg, values=(label, pkg))
+            selected()
+            if not busy:
+                result.configure(text=f"{len(table.get_children())} 个应用 · 可搜索名称或包名")
+
+        def loading(value):
+            nonlocal busy
+            busy = value
+            refresh.configure(state="disabled" if busy else "normal")
+            selected()
+
+        def reload_list():
+            if busy:
+                return
+            loading(True)
+            packages.clear()
+            show()
+            result.configure(text="正在读取当前用户的第三方应用…")
+            def work():
+                runner = CommandRunner(lambda _: None)
+                args = [self.adb, "-s", device.serial, "shell"]
+                code, uid = runner.run(args + ["am", "get-current-user"])
+                found = {}
+                if not code and re.fullmatch("[0-9]+", uid):
+                    code, listing = runner.run(args + ["pm", "list", "packages", "-3", "--user", uid])
+                    if not code:
+                        found = {pkg: "—" for line in listing.splitlines()
+                                 if line.startswith("package:") and app_projection.PACKAGE.fullmatch(pkg := line[8:].strip())}
+                    if found:
+                        try:
+                            _, labels = app_projection.fetch_apps(self.adb, self.scrcpy, device.serial)
+                            for pkg in found.keys() & labels.keys():
+                                found[pkg] = labels[pkg][0]
+                        except (OSError, ValueError, subprocess.SubprocessError):
+                            pass
+                else:
+                    code = 1
+                def done():
+                    nonlocal user
+                    if dialog.winfo_exists():
+                        user = uid
+                        packages.update(found)
+                        loading(False)
+                        show()
+                        if code:
+                            result.configure(text="读取失败，请检查手机连接后刷新")
+                if not self.closing:
+                    self.after(0, done)
+            threading.Thread(target=work, daemon=True).start()
+
         def uninstall():
-            value = package.get().strip()
-            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", value):
-                result.configure(text="请输入完整包名，例如 com.example.app")
+            if busy or not table.selection():
                 return
-            if not messagebox.askyesno(APP_NAME, f"确认从 {device.model or device.serial}（{device.serial}）卸载 {value}？"):
+            pkg = table.selection()[0]
+            if pkg not in packages or self.selected_device_silent() != device:
+                result.configure(text="设备已切换，请重新选择原设备")
                 return
-            button.configure(state="disabled")
+            if not messagebox.askyesno("确认卸载",
+                    f"{device.model}（{device.serial}） · 用户 {user}\n{packages[pkg]}\n{pkg}\n\n卸载将删除该用户的应用及本地数据，继续吗？",
+                    parent=dialog, default="no"):
+                return
+            loading(True)
+            result.configure(text="正在卸载，请查看手机是否需要确认…")
             def done(code, output):
                 if not dialog.winfo_exists():
                     return
-                button.configure(state="normal")
-                result.configure(text="卸载成功" if code == 0 else "卸载失败：" + (output or "ADB 命令失败"))
+                loading(False)
+                if code == 0 and "Success" in output.splitlines():
+                    packages.pop(pkg, None)
+                    show()
+                    result.configure(text=f"已卸载 {pkg}")
+                else:
+                    result.configure(text="未确认卸载成功，请刷新核对。" + output[:150])
                 self.status.configure(text=result.cget("text"))
-            self.run_device_command(device, ["uninstall", value], "apk_uninstall", "正在卸载应用…", done)
+            self.run_device_command(device, ["shell", "pm", "uninstall", "--user", user, pkg],
+                                    "apk_uninstall", "正在卸载应用…", done, timeout=60)
         button.configure(command=uninstall)
+        refresh.configure(command=reload_list)
+        query.trace_add("write", show)
+        table.bind("<<TreeviewSelect>>", selected)
+        search.focus_set()
+        reload_list()
 
     def open_shell(self):
         device = self.selected_device()
@@ -2925,33 +3060,152 @@ class MirrorDesk(Desktop, tk.Tk):
         dialog = self.new_dialog(("shell", device.serial))
         if dialog is None:
             return
-        dialog.title("ADB Shell · " + device.serial); self.center_window(dialog, 720, 480); dialog.transient(self)
-        body = ttk.Frame(dialog, padding=12); body.pack(fill="both", expand=True)
-        output = tk.Text(body, bg="#101820", fg="#d7e8f5", font=("Consolas", 10), state="disabled")
+        dialog.title("ADB Shell · " + device.serial)
+        self.center_window(dialog, 790, 530)
+        dialog.transient(self)
+        body = ttk.Frame(dialog, padding=12)
+        body.pack(fill="both", expand=True)
+        tools = ttk.Frame(body)
+        tools.pack(fill="x", pady=(0, 8))
+        status = ttk.Label(tools, text="单条命令 · ↑ ↓ 浏览本次历史", style="Sub.TLabel")
+        status.pack(side="left")
+        controls = ttk.Frame(body)
+        controls.pack(side="bottom", fill="x", pady=(10, 0))
+        run_button = ttk.Button(controls, text="执行")
+        run_button.pack(side="right")
+        stop_button = ttk.Button(controls, text="停止", state="disabled")
+        stop_button.pack(side="right", padx=6)
+        history = []
+        presets = ["getprop ro.product.model", "getprop ro.build.version.release",
+                   "wm size", "dumpsys battery", "df -h /data", "pm list packages -3"]
+        command = ttk.Combobox(controls, values=presets)
+        command.pack(side="left", expand=True, fill="x")
+        output = tk.Text(body, bg="#101820", fg="#d7e8f5", font=("Consolas", 10),
+                         padx=10, pady=8, state="disabled", wrap="char")
+        scroll = ttk.Scrollbar(body, command=output.yview)
+        scroll.pack(side="right", fill="y")
+        output.configure(yscrollcommand=scroll.set)
         output.pack(fill="both", expand=True)
-        command = ttk.Entry(body); command.pack(fill="x", pady=(8, 4)); command.focus_set()
-        run_button = ttk.Button(body, text="执行")
-        run_button.pack(anchor="e")
-        def run():
+        cursor, proc = 0, None
+        def append(text, clear=False):
+            output.configure(state="normal")
+            if clear:
+                output.delete("1.0", "end")
+            output.insert("end", text)
+            if output.compare("1.0 + 500000 chars", "<", "end-1c"):
+                output.delete("1.0", "end-400000chars")
+            if int(output.index("end-1c").split(".")[0]) > 5000:
+                output.delete("1.0", "end-4000lines")
+            output.see("end")
+            output.configure(state="disabled")
+
+        def copy():
+            text = output.get("sel.first", "sel.last") if output.tag_ranges("sel") else output.get("1.0", "end-1c")
+            if text:
+                dialog.clipboard_clear()
+                dialog.clipboard_append(text)
+                status.configure(text="已复制")
+
+        def browse(delta):
+            nonlocal cursor
+            cursor = min(len(history), max(0, cursor + delta))
+            command.set(history[cursor] if cursor < len(history) else "")
+            command.icursor("end")
+            return "break"
+
+        def stop():
+            if proc and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+
+        def run(event=None):
+            nonlocal proc, cursor
             value = command.get().strip()
-            if not value:
-                return
+            if proc or not value:
+                return "break"
+            if self.selected_device_silent() != device:
+                status.configure(text="请重新选择此设备")
+                return "break"
+            try:
+                proc = subprocess.Popen([self.adb, "-s", device.serial, "shell", value],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except OSError as exc:
+                status.configure(text=f"启动失败 {exc}")
+                return "break"
+            if value in history:
+                history.remove(value)
+            history.append(value)
+            del history[:-50]
+            cursor = len(history)
+            command.configure(values=list(reversed(history)) + presets)
+            command.set("")
+            append("$ " + value + "\n")
+            status.configure(text="执行中 · 停止只断开本次 ADB 命令")
             run_button.configure(state="disabled")
-            def work():
-                code, text = CommandRunner(self.log).run([self.adb, "-s", device.serial, "shell", value], timeout=30)
-                def done():
-                    if not dialog.winfo_exists():
+            stop_button.configure(state="normal")
+            child = proc
+            chunks = queue.Queue(maxsize=64)
+            closed = threading.Event()
+
+            def emit(item):
+                while not closed.is_set():
+                    try:
+                        chunks.put(item, timeout=.2)
                         return
-                    output.configure(state="normal")
-                    output.insert("end", f"$ {value}\n{text or ('返回码 ' + str(code))}\n\n")
-                    output.see("end")
-                    output.configure(state="disabled")
-                    run_button.configure(state="normal")
-                    self.status.configure(text="Shell 命令完成" if code == 0 else "Shell 命令失败")
-                self.after(0, done)
-            threading.Thread(target=work, daemon=True).start()
+                    except queue.Full:
+                        pass
+
+            def read():
+                import codecs
+                decoder = codecs.getincrementaldecoder("utf8")("replace")
+                try:
+                    with child.stdout:
+                        for raw in iter(lambda: child.stdout.read1(4096), b""):
+                            emit(decoder.decode(raw))
+                        emit(decoder.decode(b"", final=True))
+                except OSError as exc:
+                    emit(str(exc))
+                finally:
+                    emit(child.wait())
+
+            def drain():
+                nonlocal proc
+                if not dialog.winfo_exists():
+                    closed.set()
+                    return
+                lines = []
+                for _ in range(16):
+                    try:
+                        chunk = chunks.get_nowait()
+                    except queue.Empty:
+                        break
+                    if isinstance(chunk, int):
+                        append("".join(lines).replace("\r", "") + f"\n[退出码 {chunk}]\n\n")
+                        proc = None
+                        status.configure(text=f"退出码 {chunk} · ↑ ↓ 浏览历史")
+                        run_button.configure(state="normal")
+                        stop_button.configure(state="disabled")
+                        return
+                    lines.append(chunk)
+                if lines:
+                    append("".join(lines).replace("\r", ""))
+                self.after(45, drain)
+            threading.Thread(target=read, daemon=True).start()
+            drain()
+            return "break"
+
+        ttk.Button(tools, text="清空输出", command=lambda: append("", True)).pack(side="right")
+        ttk.Button(tools, text="复制", command=copy).pack(side="right", padx=6)
+        command.bind("<Up>", lambda _: browse(-1))
+        command.bind("<Down>", lambda _: browse(1))
+        command.bind("<Return>", run)
+        dialog.bind("<Destroy>", lambda e: stop() if e.widget is dialog else None, add=True)
         run_button.configure(command=run)
-        command.bind("<Return>", lambda _event: run())
+        stop_button.configure(command=stop)
+        command.focus_set()
 
     def on_clipboard_toggle(self):
         self.status.configure(text="已开启双向剪贴板同步" if self.clipboard_sync.get() else "已关闭双向剪贴板同步")

@@ -1,6 +1,8 @@
 """An offline HTML document with the live SDL window in an embedded element."""
 import tkinter as tk
-from tkinter import ttk
+from tkinter import ttk, colorchooser
+import re
+import time
 
 import mirror_window as mw
 from symbols import icon
@@ -39,6 +41,8 @@ class WebView:
         self.links = []
         self.trim = True
         self.toolbar_buttons = []
+        self.background = "#ffffff"
+        self.tab_color = "#e7ecf4"
         try:
             _, (x0, y0, x1, y1) = mw.window_bounds(hwnd)
             width, height = min(p(1070), x1-x0-p(24)), min(p(715), y1-y0-p(54))
@@ -58,6 +62,16 @@ class WebView:
                 tk.Button(nav, text=label, font=("Segoe UI", 13), cursor="hand2", bd=0,
                           bg="white", fg="#405471", padx=p(7), pady=0,
                           command=lambda d=delta: self.select((self.index+d) % len(ARTICLES))).pack(side="left")
+            self.nav = nav
+            self.tabs = tabs
+            self.colors = []
+            for shade in (None, "#181a1e", "#edf2f7", "#f5f5f5", "#ffffff"):
+                swatch = tk.Button(nav, text="" if shade else "＋", width=2, bg=shade or "#dbe6f6",
+                                   relief="solid", bd=1, cursor="hand2",
+                                   command=lambda c=shade: self.set_color(c))
+                swatch.pack(side="right", padx=p(3))
+                self.colors.append(swatch)
+            tk.Label(nav, text="底色", bg="white").pack(side="right", padx=p(4))
             self.address = tk.Label(nav, anchor="w", bg="#f0f4f9", fg="#41516a", padx=p(14), pady=p(4),
                                     font=("Microsoft YaHei UI", 9))
             self.address.pack(side="left", fill="x", expand=True, padx=p(8))
@@ -71,6 +85,9 @@ class WebView:
             self.slot = tk.Frame(view.html, bg="white", bd=0, highlightthickness=0)
             self.resize(width, height)
             view.document.getElementById("preview").widget = self.slot
+            color = app.config_data.get("web_background")
+            self.set_color(color if isinstance(color, str) and re.fullmatch("#[0-9a-fA-F]{6}", color) else "#ffffff",
+                           remember=False)
             self.select(0)
             win.deiconify()
             # Tkhtml maps replacement widgets on its first window layout event.
@@ -85,6 +102,42 @@ class WebView:
         except Exception:
             self.destroy()
             raise
+
+    def set_color(self, color, remember=True):
+        if not color:
+            color = colorchooser.askcolor(self.background, parent=self.window, title="网页底色")[1]
+        if not color:
+            return
+        self.background = color
+        r, g, b = bytes.fromhex(color[1:])
+        dark = .299*r + .587*g + .114*b < 145
+        ink, muted, accent = ("#f4f7fb", "#dae3ef", "#9cc6ff") if dark else ("#142438", "#243a52", "#134c97")
+        self.page.add_css(f"body, table, #sample, #article {{background-color:{color}; color:{ink}}} "
+                          f"p {{color:{muted}}} .tag {{color:{accent}}}")
+        self.slot.configure(bg=color)
+        self.window.configure(bg=color)
+        self.bar.configure(bg=color)
+        self.tab_color = "#" + "".join(f"{round(.87*v + .13*(255 if dark else 0)):02x}" for v in (r, g, b))
+        self.tabs.configure(bg=self.tab_color)
+        self.nav.configure(bg=color)
+        for item in self.nav.winfo_children():
+            if item not in self.colors:
+                item.configure(bg=color, fg=ink)
+        for i, tab in enumerate(self.links):
+            tab.configure(bg=color if i == self.index else self.tab_color, fg=ink,
+                          activebackground=color, activeforeground=ink)
+        style = ttk.Style(self.window)
+        style.configure("WebBar.TButton", background=color, bordercolor=color,
+                        lightcolor=color, darkcolor=color)
+        style.map("WebBar.TButton", background=[("active", self.tab_color)])
+        for btn in self.toolbar_buttons:
+            btn.configure(style="WebBar.TButton", image=icon(self.app, btn.symbol, self.app.px(18), muted, color))
+        self.sync_record_button()
+        for btn in self.colors:
+            btn.configure(relief="sunken" if btn.cget("bg") == color else "solid")
+        if remember:
+            self.app.config_data["web_background"] = color
+            self.app.save_config()
 
     def layout(self):
         p = self.app.px
@@ -104,34 +157,52 @@ class WebView:
 
     def build_toolbar(self):
         app, p = self.app, self.app.px
-        bar = tk.Frame(self.window, bg="white", padx=p(7), pady=p(12))
+        self.bar = bar = tk.Frame(self.window, bg="white", padx=p(7), pady=p(12))
         bar.pack(side="right", fill="y")
         for i, (symbol, caption, _) in enumerate(app.sidebar.actions):
-            if symbol == "power":
+            if symbol == "panel":
                 caption = "息屏 / 亮屏"
+            if symbol == "power":
+                caption = "电源键 · 长按调用手机电源功能"
             if symbol == "record":
                 caption = "开始 / 停止录制"
                 self.record_index = i
             self.add_button(bar, symbol, caption, lambda n=i: self.invoke(n))
+            if symbol == "power":
+                btn = self.toolbar_buttons[-1]
+                btn.bind("<ButtonPress-1>", self.power_down)
+                btn.bind("<ButtonRelease-1>", lambda e, n=i: self.power_up(e, n))
             if symbol == "camera":
                 self.toolbar_buttons[-1].bind("<Button-3>", lambda _, n=i: self.invoke(n, edit=True))
         self.add_button(bar, "phone", "完整画面 / 隐藏上下边缘", self.toggle_fit)
         self.sync_record_button()
 
+    def power_down(self, event):
+        self.power_started = time.monotonic()
+        return "break"
+
+    def power_up(self, event, index):
+        start = getattr(self, "power_started", None)
+        self.power_started = None
+        if start and event.widget.winfo_containing(*event.widget.winfo_pointerxy()) == event.widget:
+            self.invoke(index, long=time.monotonic() - start >= .65)
+        return "break"
+
     def sync_record_button(self):
         serial = next((s for s, p in self.app.processes.items() if p is self.video.process), None)
         active = self.app.running(self.app.recordings, serial)
         self.toolbar_buttons[self.record_index].configure(
-            image=icon(self.app, "stop" if active else "record", self.app.px(18), "#ce3245"))
+            image=icon(self.app, "stop" if active else "record", self.app.px(18), "#e34b5d", self.background))
 
     def add_button(self, bar, symbol, hint, command):
         p = self.app.px
         button = self.app.make_button(bar, "", command, tooltip=hint, style="Link.TButton")
         button.configure(image=icon(self.app, symbol, p(18), "#526988"), cursor="hand2", padding=p(4))
         button.pack(fill="both", expand=True)
+        button.symbol = symbol
         self.toolbar_buttons.append(button)
 
-    def invoke(self, i, edit=False):
+    def invoke(self, i, edit=False, long=False):
         app = self.app
         process = self.video.process
         device = next((d for d in app.devices if app.processes.get(d.serial) is process), None)
@@ -139,7 +210,9 @@ class WebView:
             if app.option_serial != device.serial:
                 app.tree.selection_set(device.serial)
                 app.update_selection()
-            if edit:
+            if long:
+                app.power_key(long=True, expected=process)
+            elif edit:
                 app.capture_screenshot(edit=True)
             else:
                 app.sidebar.actions[i][2]()
@@ -155,7 +228,7 @@ class WebView:
         self.index = index
         name, title, intro, sections = ARTICLES[index]
         for i, btn in enumerate(self.links):
-            btn.configure(bg="white" if i == index else "#e7ecf4")
+            btn.configure(bg=self.background if i == index else self.tab_color)
         self.address.configure(text="本地文档    /    设计指南    /    " + name)
         text = f'<div class="tag">DESIGN NOTES　 /　0{index+1}</div><h1>{title}</h1><p>{intro}</p>'
         for i, (heading, paragraph) in enumerate(sections, 1):

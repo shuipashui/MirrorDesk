@@ -146,12 +146,13 @@ def stack_sidebar(widget, process, keyboard=None):
         user.SetWindowPos(bar, video, 0, 0, 0, 0, 0x13)
 
 
-def sidebar_bounds(process, keyboard=None):
+def sidebar_bounds(process, keyboard=None, bar=None):
     hwnd = find_window(process)
     if not hwnd or user.IsIconic(hwnd) or embedded(hwnd):
         return None
     front = user.GetForegroundWindow()
-    if front != hwnd:
+    own_bar = user.GetAncestor(bar.winfo_id(), 2) if bar and bar.winfo_exists() else None
+    if front != hwnd and front != own_bar:
         pid = wt.DWORD()
         user.GetWindowThreadProcessId(front, ct.byref(pid))
         if pid.value == os.getpid() and not (keyboard and keyboard.winfo_exists() and keyboard.winfo_ismapped()
@@ -280,7 +281,10 @@ def fullscreen_state(hwnd):
     if not hwnd or user.IsIconic(hwnd):
         return None
     # SDL removes the caption and sizing frame when entering fullscreen.
-    return not bool(user.GetWindowLongW(hwnd, -16) & 0x40C40000)
+    style = user.GetWindowLongW(hwnd, -16)
+    if not style or style & 0x40000000:
+        return None
+    return not bool(style & 0x00C40000)
 
 
 def embedded(hwnd):

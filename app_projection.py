@@ -161,22 +161,44 @@ def open_primary(app, serial, package, attempts=50, *, restart=False):
         return
     app.bring_back_video()
     video = app.processes.get(serial)
-    def done(code, output, retried=False):
-        if not app.closing and app.option_serial == serial:
-            if package == WECHAT and not retried and "unable to resolve intent" in output.lower():
-                app.log("微信默认入口无法解析，尝试主屏显式入口")
-                app.run_device_command(device, ["shell", "am", "start", "--display", "0",
-                    "--user", "current", "-n", "com.tencent.mm/.ui.LauncherUI"],
-                    callback=lambda c, out: done(c, out, True), timeout=8)
-                return
-            failed = code or "Error" in output or "Exception" in output
-            app.status.configure(text="无法在主屏打开，请解锁手机后手动打开应用" if failed else "已请求在手机主屏打开应用")
-            if package == WECHAT and video:
-                app.after(1800, check_wechat, app, serial, video)
-    options = ["-S", "--user", "current"] if restart else []
-    app.run_device_command(device, ["shell", "am", "start", "--display", "0", *options, "-a",
-                            "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER",
-                            "-p", package], callback=done, timeout=8)
+    def active():
+        return (not app.closing and app.option_serial == serial and
+                app.processes.get(serial) is video)
+
+    def finish(code, output):
+        if not active():
+            return
+        failed = code or re.search(r"(?i)error:|exception|status:\s*(?:timeout|canceled)", output)
+        app.status.configure(text="主屏启动失败，请查看运行日志" if failed else "已向手机主屏发送启动请求")
+        if package == WECHAT and video:
+            app.after(1800, check_wechat, app, serial, video)
+
+    intent = ["-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER"]
+    base = ["shell", "am", "start", "--display", "0", "--user", "current", "-W"]
+    def resolved(code, output):
+        if not active():
+            return
+        component = next((line.strip() for line in output.splitlines() if re.fullmatch(
+            re.escape(package) + r"/[A-Za-z0-9_.]+", line.strip())), None)
+        if not component and package == WECHAT:
+            component = "com.tencent.mm/.ui.LauncherUI"
+        if not component:
+            finish(1, "")
+            return
+        app.run_device_command(device, base + intent + ["-n", component], callback=finish, timeout=12)
+
+    def done(code, output):
+        if not active():
+            return
+        if "unable to resolve intent" in output.lower() or "error type 3" in output.lower():
+            app.log("默认入口无法解析，正在查询当前用户的应用启动组件")
+            app.run_device_command(device, ["shell", "cmd", "package", "resolve-activity",
+                "--brief", "--user", "current"] + intent + ["-p", package], callback=resolved, timeout=6)
+        else:
+            finish(code, output)
+    # A trailing package restricts the launcher intent. Never stop an app on retry.
+    app.run_device_command(device, base + (["-S"] if restart else []) +
+                           intent + ["-f", "0x10200000", package], callback=done, timeout=12)
 
 
 def picker(app):

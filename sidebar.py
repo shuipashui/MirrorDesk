@@ -1,4 +1,5 @@
 """Floating controls for the selected scrcpy video session."""
+import time
 import tkinter as tk
 from tkinter import font
 
@@ -9,7 +10,8 @@ from symbols import icon
 BASE = "#f5f9ff"
 HOVER = "#dbeaff"
 TEXT = "#14395f"
-IDLE_ALPHA = .46
+IDLE_ALPHA = .32
+IDLE = "#303847"
 ICON_SIZE = 21
 BAR_WIDTH = 32
 
@@ -32,6 +34,8 @@ class Sidebar:
         self.app = app
         self.window = self.timer = self.target = None
         self.buttons = []
+        self.pressed = None
+        self.hover_until = 0
         self.actions = [
             ("back", "返回", lambda: app.send_keyevent(4)),
             ("home", "主页", lambda: app.send_keyevent(3)),
@@ -41,13 +45,13 @@ class Sidebar:
             ("quieter", "音量减", lambda: app.send_keyevent(25)),
             ("camera", "截图", app.capture_screenshot),
             ("record", "开始录制", app.toggle_recording),
-            ("power", "手机息屏", lambda: app.set_device_screen(app.screen_off.get())),
+            ("power", "电源键", app.power_key),
+            ("panel", "手机息屏", lambda: app.set_device_screen(app.screen_off.get())),
             ("full", "进入全屏", self.fullscreen),
         ]
 
     def fullscreen(self):
-        self.app.fullscreen.set(not self.app.fullscreen.get())
-        self.app.fullscreen_changed()
+        self.app.toggle_video_fullscreen()
 
     def toggle(self):
         if self.app.sidebar_enabled.get():
@@ -72,6 +76,8 @@ class Sidebar:
         if self.window:
             self.window.destroy()
             self.window = None
+        self.pressed = None
+        self.hover_until = 0
         self.buttons.clear()
         self.target = None
 
@@ -83,6 +89,29 @@ class Sidebar:
                 self.app.capture_screenshot(edit=True)
             else:
                 self.actions[i][2]()
+
+    def press(self, i, event):
+        self.pressed = (i, self.target, time.monotonic(), event.num)
+        if self.actions[i][0] == "power":
+            press = self.pressed
+            def hold():
+                if self.pressed is press and self.target is press[1]:
+                    self.pressed = None
+                    if event.widget.winfo_containing(*event.widget.winfo_pointerxy()) == event.widget:
+                        self.app.power_key(long=True, expected=self.target)
+            self.app.after(650, hold)
+
+    def release(self, i, event):
+        press, self.pressed = self.pressed, None
+        if not press or press[:2] != (i, self.target) or press[3] != event.num:
+            return
+        if not (0 <= event.x < event.widget.winfo_width() and 0 <= event.y < event.widget.winfo_height()):
+            return
+        self.hover_until = time.monotonic() + .25
+        if self.actions[i][0] == "power" and time.monotonic() - press[2] >= .65:
+            self.app.power_key(long=True, expected=self.target)
+        else:
+            self.invoke(i, edit=event.num == 3)
 
     def create(self):
         win = self.window = tk.Toplevel(self.app, bg=BASE)
@@ -103,13 +132,16 @@ class Sidebar:
             if symbol == "record":
                 btn.idle_icons = btn.icons
                 btn.stop_icons = [icon(self.app, "stop", self.app.px(ICON_SIZE), ink, color) for color in (BASE, HOVER)]
+            btn.dim = icon(self.app, symbol, self.app.px(ICON_SIZE), "#ffacb4" if symbol == "record" else "#ffffff", IDLE)
             if symbol == "camera":
-                btn.bind("<ButtonRelease-3>", lambda _, n=i: self.invoke(n, edit=True))
+                btn.bind("<ButtonPress-3>", lambda e, n=i: self.press(n, e))
+                btn.bind("<ButtonRelease-3>", lambda e, n=i: self.release(n, e))
             btn.configure(image=btn.icons[0])
             btn.bind("<Enter>", lambda e: e.widget.configure(bg=HOVER, image=e.widget.icons[1]))
-            btn.bind("<Leave>", lambda e: e.widget.configure(bg=BASE, image=e.widget.icons[0]))
-            btn.bind("<ButtonRelease-1>", lambda e, n=i: self.invoke(n)
-                     if 0 <= e.x < e.widget.winfo_width() and 0 <= e.y < e.widget.winfo_height() else None)
+            btn.bind("<Leave>", lambda e: e.widget.configure(bg=BASE, image=e.widget.icons[0])
+                     if self.last and self.last[3] else e.widget.configure(bg=IDLE, image=e.widget.dim))
+            btn.bind("<ButtonPress-1>", lambda e, n=i: self.press(n, e))
+            btn.bind("<ButtonRelease-1>", lambda e, n=i: self.release(n, e))
             self.buttons.append(btn)
 
     def tick(self):
@@ -134,8 +166,15 @@ class Sidebar:
             self.close()
             return
         keyboard = getattr(app, "keyboard_window", None) if getattr(app, "keyboard_serial", None) == d.serial else None
-        bounds = mirror_window.sidebar_bounds(process, keyboard)
+        bounds = mirror_window.sidebar_bounds(process, keyboard, self.window)
+        # A Tk focus transition during a click must not withdraw the button
+        # before it receives the matching release.
+        if not bounds and self.window and process is self.target and self.pressed:
+            if time.monotonic() - self.pressed[2] < 1.2:
+                self.timer = app.after(60, self.tick)
+                return
         if not bounds:
+            self.pressed = None
             self.target = None
             if self.window and self.window.winfo_ismapped():
                 self.window.withdraw()
@@ -156,19 +195,24 @@ class Sidebar:
         mx, my = win.winfo_pointerxy()
         inside = (win.winfo_ismapped() and win.winfo_rootx() <= mx < win.winfo_rootx()+win.winfo_width()
                   and win.winfo_rooty() <= my < win.winfo_rooty()+win.winfo_height())
+        if inside:
+            self.hover_until = time.monotonic() + .18
+        inside = inside or self.pressed is not None or time.monotonic() < self.hover_until
         extra = self.extra_width if inside else 0
         flip = x + width + extra > work[2] or (x < rect[0] and x-extra >= work[0])
         if flip:
             x -= extra
+        x = max(work[0], min(x, work[2]-width-extra))
         recording = self.app.running(self.app.recordings, self.app.option_serial)
         state = x, y, row, inside, flip, self.app.screen_off.get(), self.app.fullscreen.get(), recording
         if self.last == state and win.winfo_ismapped():
             return
         self.last = state
         win.attributes("-alpha", 1.0 if inside else IDLE_ALPHA)
+        win.configure(bg=BASE if inside else IDLE)
         win.geometry(f"{width+extra}x{height}+{x}+{y}")
         for i, (symbol, caption, _) in enumerate(self.actions):
-            if symbol == "power" and self.app.screen_off.get():
+            if symbol == "panel" and self.app.screen_off.get():
                 caption = "手机亮屏"
             if symbol == "full" and self.app.fullscreen.get():
                 caption = "退出全屏"
@@ -179,11 +223,14 @@ class Sidebar:
                 btn.configure(image=btn.icons[int(btn.cget("bg") == HOVER)])
             if symbol == "camera":
                 caption = "截图/编辑"
-            btn.configure(text=caption if inside else "",
+            hover = inside and i*row <= my-y < (i+1)*row and x <= mx < x+width+extra
+            dim = icon(self.app, "stop", p(ICON_SIZE), "#ffacb4", IDLE) if symbol == "record" and recording else btn.dim
+            btn.configure(image=btn.icons[int(hover)] if inside else dim,
+                          bg=(HOVER if hover else BASE) if inside else IDLE, text=caption if inside else "",
                           compound="right" if flip else "left",
                           anchor=("e" if flip else "w") if inside else "center",
                           padx=(width-p(ICON_SIZE))//2 if inside else 0)
             btn.place(x=0, y=i*row, width=width+extra, height=row)
         if not win.winfo_ismapped():
             win.deiconify()
-            mirror_window.prepare_sidebar(win)
+        mirror_window.prepare_sidebar(win)
