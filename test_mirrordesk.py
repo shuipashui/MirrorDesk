@@ -291,14 +291,26 @@ class DesktopTests(unittest.TestCase):
             colors = {icon.get(x, y) for x in range(icon.width()) for y in range(icon.height())}
             self.assertGreater(len(colors), 12)
 
-    def test_screenshot_prefills_name_before_capture(self):
+    def test_screenshot_captures_before_prompting(self):
         w = self.ui
-        with patch.object(app.filedialog, "asksaveasfilename", return_value="") as save:
+        png = b"\x89PNG\r\n\x1a\nIEND\xaeB\x60\x82"
+        with patch.object(app.filedialog, "asksaveasfilename", return_value="") as save, \
+                patch.object(app.subprocess, "run", return_value=Mock(returncode=0, stdout=png)) as run, \
+                patch.object(app.shot_editor, "decode", return_value=Mock()), \
+                patch.object(app.shot_editor, "dib", return_value=b"DIB"), \
+                patch.object(app.shot_editor, "put_clipboard", return_value=True) as copy, \
+                patch.object(app.threading, "Thread", side_effect=lambda target, **kw: Mock(start=target)):
             for model, prefix in [("Pixel 8", "Pixel_8"), ("手机/测试:1", "手机_测试_1"), ("", "Android")]:
                 self.phone.model = model
                 w.show_devices([self.phone], 0)
                 w.capture_action.invoke()
+                self.assertTrue(run.called)
+                save.assert_not_called()
+                w.update()
+                copy.assert_called_with(w.winfo_id(), b"DIB")
+                self.assertIsNot(save.call_args.kwargs["parent"], w)
                 self.assertRegex(save.call_args.kwargs["initialfile"], "^" + prefix + r"_\d{8}_\d{6}\.png$")
+                save.reset_mock()
                 self.assertFalse(w.screenshot_jobs)
 
     def test_refresh_keeps_selection(self):
@@ -365,6 +377,36 @@ class DesktopTests(unittest.TestCase):
         w.open_settings()
         self.assertIsNot(w.dialogs["设置"], first)
         w.dialogs["设置"].destroy()
+
+    def test_app_picker_search_and_open_only_selected_device(self):
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        def widgets(parent):
+            for child in parent.winfo_children():
+                yield child
+                yield from widgets(child)
+        with patch("app_projection.fetch_apps", return_value=(35, {"org.test.first": ("First", False),
+                "org.test.clock": ("时钟", True)})), patch("app_projection.launch") as launch, \
+                patch.object(app.threading, "Thread", side_effect=lambda target, **kw: Mock(start=target)):
+            w.quick_buttons[0][0].invoke()
+            w.update()
+            win = w.dialogs["应用投屏", self.phone.serial]
+            try:
+                controls = list(widgets(win))
+                edit = next(x for x in controls if isinstance(x, app.ttk.Entry))
+                tree = next(x for x in controls if isinstance(x, app.ttk.Treeview))
+                button = next(x for x in controls if isinstance(x, app.ttk.Button) and x.cget("text") == "打开窗口")
+                self.assertEqual(len(tree.get_children()), 2)
+                edit.insert(0, "unknown")
+                self.assertTrue(button.instate(["disabled"]))
+                edit.delete(0, "end")
+                edit.insert(0, "时钟")
+                self.assertEqual(tree.selection(), ("org.test.clock",))
+                button.invoke()
+                launch.assert_called_once_with(w, self.phone.serial, "org.test.clock", "时钟", 35)
+            finally:
+                if win.winfo_exists():
+                    win.destroy()
 
     def test_keyboard_actions_follow_text(self):
         w = self.ui
@@ -501,7 +543,8 @@ class DesktopTests(unittest.TestCase):
         previous, toggle, following = w.media_buttons
         self.assertTrue(all(not b.cget("text") and b.cget("image") and b.instate(["disabled"])
                             for b in w.media_buttons))
-        self.assertNotIn("通知栏", [b.cget("text") for b, _ in w.quick_buttons])
+        self.assertNotIn("键盘输入", [b.cget("text") for b, _ in w.quick_buttons])
+        self.assertEqual(w.quick_buttons[0][0].cget("text"), "应用投屏")
         with patch.object(w, "run_device_command") as run:
             w.show_devices([self.phone, self.wifi], 0)
             previous.invoke()
@@ -643,19 +686,35 @@ class DesktopTests(unittest.TestCase):
             finally:
                 dialog.destroy()
 
-    def test_native_and_hid_keyboard(self):
+    def test_direct_keyboard_independent_of_mouse_and_recording(self):
         w = self.ui
         try:
-            self.assertIn("--prefer-text", w.build_command(self.phone))
-            w.prefer_text.set(False)
-            self.assertNotIn("--prefer-text", w.build_command(self.phone))
-            w.prefer_text.set(True)
+            self.assertEqual(w.keyboard_mode.get(), "phone")
+            self.assertTrue(w.direct_client().is_file())
+            for mode in ("pc", "phone", "keys"):
+                w.keyboard_mode.set(mode)
+                cmd = w.build_command(self.phone)
+                self.assertEqual(cmd[0], w.scrcpy if mode == "keys" else str(w.direct_client()))
+                self.assertEqual("--prefer-text" in cmd, mode == "pc")
+                self.assertIn("--keyboard=uhid" if mode == "phone" else "--keyboard=sdk", cmd)
+                self.assertIn("--mouse=sdk", cmd)
+                record = w.build_command(self.phone, RecordingSettings("a.mp4", "mp4", 30, False))
+                self.assertEqual(record[0], w.scrcpy)
+                self.assertFalse(any(x.startswith(("--keyboard=", "--mouse=", "--prefer-text")) for x in record))
             w.control_mode.set("HID")
+            w.keyboard_mode.set("pc")
             cmd = w.build_command(self.phone)
-            self.assertIn("--keyboard=uhid", cmd)
-            self.assertNotIn("--prefer-text", cmd)
+            self.assertIn("--mouse=uhid", cmd)
+            self.assertIn("--keyboard=sdk", cmd)
+            self.assertIn("--prefer-text", cmd)
+            w.save_controls()
+            self.assertEqual(w.config_data["direct_keyboard"], "pc")
+            self.assertTrue(w.config_data["hid_mouse"])
         finally:
             w.control_mode.set("系统 API（默认）")
+            w.keyboard_mode.set("phone")
+            w.config_data.pop("hid_mouse", None)
+            w.config_data.pop("direct_keyboard", None)
 
     def test_failed_remote_verification_does_not_report_success(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -770,7 +829,7 @@ class DesktopTests(unittest.TestCase):
             page = web_view.WebView(w, Mock(), 123, Mock())
             try:
                 embedded.return_value.mount.assert_called_once_with(page.slot)
-                self.assertEqual(len(page.toolbar_buttons), 10)
+                self.assertEqual(len(page.toolbar_buttons), 11)
                 self.assertTrue(all(b.winfo_ismapped() for b in page.toolbar_buttons))
                 page.toggle_fit()
                 self.assertFalse(page.trim)
@@ -838,12 +897,50 @@ class DesktopTests(unittest.TestCase):
                 for other in (w, w.utilities_window):
                     foreground.return_value = mw.user.GetAncestor(other.winfo_id(), 2)
                     self.assertIsNone(mw.sidebar_bounds(p))
+                keyboard = tk.Toplevel(w)
+                try:
+                    w.update()
+                    foreground.return_value = mw.user.GetAncestor(keyboard.winfo_id(), 2)
+                    self.assertIsNotNone(mw.sidebar_bounds(p, keyboard))
+                    foreground.return_value = mw.user.GetAncestor(w.winfo_id(), 2)
+                    self.assertIsNone(mw.sidebar_bounds(p, keyboard))
+                finally:
+                    keyboard.destroy()
                 foreground.return_value = hwnd
                 with patch.object(mw.user, "IsIconic", return_value=True):
                     self.assertIsNone(mw.sidebar_bounds(p))
         finally:
             video.destroy()
             w.utilities_window.destroy()
+
+    @unittest.skipUnless(os.name == "nt", "Windows Z order")
+    def test_sidebar_returns_above_keyboard_or_video_after_switch(self):
+        mw = app.mirror_window
+        bar, keyboard, proc = Mock(), Mock(), Mock(_video_hwnd=10)
+        bar.winfo_id.return_value = 20
+        keyboard.winfo_id.return_value = 30
+        with patch.object(mw, "user") as user:
+            user.GetAncestor.side_effect = lambda hwnd, _: hwnd
+            user.IsIconic.return_value = False
+            user.IsWindowVisible.return_value = True
+            user.GetWindowLongW.return_value = 8
+            user.GetForegroundWindow.return_value = 40
+            mw.stack_sidebar(bar, proc, keyboard)
+            self.assertEqual(user.SetWindowPos.call_args_list[0].args[:2], (20, -2))
+            self.assertEqual(user.SetWindowPos.call_args.args[:2], (20, 10))
+            user.GetWindowLongW.return_value = 0
+            user.GetWindow.side_effect = lambda hwnd, _: {30: 40, 10: 20}.get(hwnd)
+            user.GetForegroundWindow.return_value = 30
+            mw.stack_sidebar(bar, proc, keyboard)
+            self.assertEqual(user.SetWindowPos.call_args.args[:2], (20, -1))
+            user.SetWindowPos.reset_mock()
+            user.GetWindow.side_effect = lambda hwnd, _: 40
+            user.GetForegroundWindow.return_value = 10
+            user.IsIconic.side_effect = lambda hwnd: hwnd == 20
+            mw.stack_sidebar(bar, proc, keyboard)
+            user.ShowWindow.assert_called_once_with(20, 4)
+            self.assertEqual(user.SetWindowPos.call_args.args[:2], (20, -1))
+            user.SetForegroundWindow.assert_not_called()
 
     def test_sidebar_lifecycle_and_hover(self):
         w = self.ui
@@ -867,9 +964,10 @@ class DesktopTests(unittest.TestCase):
                 with patch.object(win, "winfo_pointerxy", return_value=(-100, -100)):
                     bar.position(*bounds)
                     w.update_idletasks()
-                    self.assertAlmostEqual(float(win.attributes("-alpha")), .35, places=2)
+                    self.assertAlmostEqual(float(win.attributes("-alpha")), sidebar.IDLE_ALPHA, places=2)
                     self.assertFalse(win.attributes("-topmost"))
                     self.assertEqual(win.winfo_rootx(), bounds[0][2]+1)
+                    self.assertEqual(win.winfo_width(), w.px(32))
                     if os.name == "nt":
                         user = app.mirror_window.user
                         handle = user.GetAncestor(win.winfo_id(), 2)
@@ -879,6 +977,10 @@ class DesktopTests(unittest.TestCase):
                     w.update_idletasks()
                     self.assertEqual(float(win.attributes("-alpha")), 1)
                     self.assertIn("键盘输入", bar.buttons[3].cget("text"))
+                    self.assertLess(win.winfo_width(), w.px(105))
+                    for btn in bar.buttons:
+                        self.assertLessEqual(btn.winfo_reqwidth(), win.winfo_width())
+                        self.assertNotIn("  ", btn.cget("text"))
                 for visible in (False, True):
                     get_bounds.return_value = bounds if visible else None
                     w.after_cancel(bar.timer)

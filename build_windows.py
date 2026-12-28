@@ -18,7 +18,7 @@ NAME = "MirrorDesk"
 def build():
     if sys.platform != "win32" or platform.machine() != "AMD64" or sys.maxsize < 2**32:
         raise SystemExit("Build with 64-bit Python on Windows x64.")
-    for name in ("adb.exe", "scrcpy.exe", "scrcpy-server"):
+    for name in ("adb.exe", "scrcpy.exe", "scrcpy-direct.exe", "scrcpy-server", "scrcpy-server-ime"):
         if not (ROOT / TOOLS / name).is_file():
             raise SystemExit(f"Missing {TOOLS / name}")
     subprocess.run([sys.executable, "-c", "import cv2, tkinter, tkinterweb"], check=True)

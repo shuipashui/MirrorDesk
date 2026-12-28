@@ -1,9 +1,11 @@
 """MirrorDesk's device list and projection controls."""
 import math
+from pathlib import Path
 import tkinter as tk
 from tkinter import ttk
 from symbols import icon
 from sidebar import Sidebar
+import app_projection
 
 
 INK = "#13243d"
@@ -15,6 +17,11 @@ WHITE = "#ffffff"
 FONT = "Microsoft YaHei UI"
 STATES = {"device": "已连接", "unauthorized": "待授权", "offline": "离线"}
 PRESETS = ("流畅  720p", "低延迟 60帧", "均衡  1080p", "清晰  原画")
+KEYBOARD_MODES = {
+    "phone": "手机输入法选字",
+    "pc": "电脑输入法选字",
+    "keys": "普通按键（游戏）",
+}
 
 
 def switch_icon(parent, enabled):
@@ -129,8 +136,10 @@ class Desktop:
         self.screen_off = tk.BooleanVar()
         self.fullscreen = tk.BooleanVar()
         self.preset = tk.StringVar(value=PRESETS[2])
-        self.control_mode = tk.StringVar(value="系统 API（默认）")
-        self.prefer_text = tk.BooleanVar(value=True)
+        self.control_mode = tk.StringVar(value="HID 兼容模式" if self.config_data.get("hid_mouse") is True
+                                         else "系统 API（默认）")
+        mode = self.config_data.get("direct_keyboard")
+        self.keyboard_mode = tk.StringVar(value=mode if isinstance(mode, str) and mode in KEYBOARD_MODES else "phone")
         self.busy = set()
         self.dialogs = {}
         self.adb_ok = None
@@ -163,6 +172,8 @@ class Desktop:
         self.status = tk.Label(footer, text="", bg=SOFT, fg=SLATE, anchor="w", width=1,
                                font=(FONT, 9))
         self.status.pack(side="left", fill="x", expand=True, padx=p(18))
+        self.edit_shot_button = tk.Button(footer, text="编辑截图", fg=BLUE, bg=SOFT,
+                  command=self.edit_last_screenshot, relief="flat", cursor="hand2", bd=0)
         self.log_window = tk.Toplevel(self)
         self.log_window.withdraw()
         self.log_window.title("运行日志 · MirrorDesk")
@@ -221,6 +232,7 @@ class Desktop:
         self.main_action = self.make_button(actions, "开始投屏", self.toggle_mirror, style="Primary.TButton")
         self.main_action.pack(side="left", fill="x", expand=True, ipady=p(4))
         self.capture_action = self.make_button(actions, "截图", self.capture_screenshot, action_key="screenshot")
+        self.capture_action.bind("<Button-3>", lambda _: self.capture_screenshot(edit=True))
         self.capture_action.pack(side="left", padx=p(10), ipady=p(4), ipadx=p(9))
         self.record_action = self.make_button(actions, "录制", self.toggle_recording)
         self.record_action.pack(side="left", ipady=p(4), ipadx=p(9))
@@ -274,7 +286,7 @@ class Desktop:
         quick.rowconfigure(1, weight=1)
         self.quick_buttons = []
         for i, (symbol, text, fn, key) in enumerate([
-                ("keyboard", "键盘输入", self.open_keyboard, None),
+                ("app_window", "应用投屏", lambda: app_projection.picker(self), None),
                 ("folder", "手机文件", self.open_file_browser, "file_browser"),
                 ("install", "安装 APK", self.install_apk, "apk_install"),
                 ("info", "设备信息", self.load_device_info, "device_info"),
@@ -396,7 +408,8 @@ class Desktop:
             command()
 
         for title, hint, action in [
-                ("配对新手机", "Android 11 及以上，在同一 Wi-Fi 下用配对码连接。", self.open_pairing),
+                ("扫码配对", "在电脑生成二维码，使用手机的无线调试功能扫描。", self.open_qr_pairing),
+                ("配对码连接", "Android 11 及以上，也可以输入六位配对码。", self.open_pairing),
                 ("重新连接", "查找已配对的设备，或尝试最近连接过的地址。", self.reconnect_recent_wireless),
                 ("输入地址", "已知手机的 IP 地址和调试端口时使用。", self.connect_wireless),
                 ("USB 转无线", "先用数据线连接手机，再切换到可信 Wi-Fi。", self.switch_usb_to_wireless)]:
@@ -414,25 +427,61 @@ class Desktop:
             self.make_button(row, label, lambda f=fn: run(f)).pack(side="left", padx=(0, 8))
         self.center_window(dialog)
 
+    def direct_client(self):
+        return Path(__file__).resolve().parent / "tools/scrcpy/scrcpy-win64-v4.1/scrcpy-direct.exe"
+
+    def save_controls(self):
+        self.config_data["direct_keyboard"] = self.keyboard_mode.get()
+        self.config_data["hid_mouse"] = self.control_mode.get().startswith("HID")
+        self.save_config()
+        self.status.configure(text="控制设置已保存，下次投屏生效")
+
     def open_settings(self):
         body = self.dialog_body("设置")
         if body is None:
             return
-        ttk.Label(body, text="控制方式", style="Section.TLabel").pack(anchor="w")
-        ttk.Combobox(body, textvariable=self.control_mode, state="readonly",
-                     values=["系统 API（默认）", "HID 兼容模式"]).pack(fill="x", pady=(8, 5))
-        ttk.Label(body, text="鼠标或键盘无法控制手机时，切换为 HID 后重新投屏。",
-                  style="Sub.TLabel").pack(anchor="w")
-        Switch(body, "优先文字输入", self.prefer_text).pack(anchor="w", pady=(self.px(12), 0))
-        ttk.Label(body, text="系统 API 模式下，玩游戏需要长按字母键时可关闭并重新投屏。",
-                  style="Sub.TLabel").pack(anchor="w")
+        p = self.px
+        ttk.Label(body, text="投屏键盘直输", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(body, text="点投屏里的输入框即可打字。更改后重新投屏生效。", style="Sub.TLabel").pack(
+            anchor="w", pady=(p(3), p(8)))
+        modes = ttk.Frame(body)
+        modes.pack(fill="x")
+        hint = ttk.Label(body, style="Sub.TLabel", wraplength=p(460))
+        def describe():
+            note = {
+                "pc": "用 Windows 输入法选字。中文通过手机剪贴板粘贴，会覆盖手机剪贴板。",
+                "phone": "手机将电脑键盘识别为外接键盘。请在手机输入法中开启实体键盘中文输入。",
+                "keys": "直接发送按键，适合游戏和长按操作。",
+            }[self.keyboard_mode.get()]
+            if self.keyboard_mode.get() == "pc" and not self.direct_client().is_file():
+                note = "缺少内置 scrcpy-direct.exe，电脑选字不可用。请重新解压完整便携包。"
+            hint.configure(text=note)
+        def choose():
+            self.save_controls()
+            describe()
+        for i, (mode, label) in enumerate(KEYBOARD_MODES.items()):
+            modes.columnconfigure(i, weight=1, uniform="keyboard")
+            tk.Radiobutton(modes, text=label, value=mode, variable=self.keyboard_mode,
+                           indicatoron=False, relief="flat", offrelief="flat", bd=0, pady=p(8),
+                           fg=INK, bg=SOFT, selectcolor="#cbdfff", activebackground="#e1ebff",
+                           cursor="hand2", command=choose).grid(
+                               row=0, column=i, sticky="ew", padx=(p(4) if i else 0, 0))
+        describe()
+        hint.pack(anchor="w", pady=(p(6), p(14)))
+        ttk.Label(body, text="鼠标控制", style="Section.TLabel").pack(anchor="w")
+        mouse = ttk.Combobox(body, textvariable=self.control_mode, state="readonly",
+                             values=["系统 API（默认）", "HID 兼容模式"])
+        mouse.pack(fill="x", pady=(p(6), p(5)))
+        mouse.bind("<<ComboboxSelected>>", lambda _: self.save_controls())
+        ttk.Label(body, text="鼠标无法控制手机时可切换为 HID，重新投屏生效。", style="Sub.TLabel").pack(anchor="w")
         Switch(body, "F4 最小化和恢复投屏", self.f4_enabled, self.projection_keys.configure).pack(
             anchor="w", pady=(self.px(12), 0))
         ttk.Label(body, textvariable=self.f4_note,
                   style="Sub.TLabel").pack(anchor="w")
         row = ttk.Frame(body)
         row.pack(fill="x", pady=(20, 0))
-        for label, fn in [("快捷键", self.open_shortcut_settings), ("控制诊断", self.diagnose_control),
+        for label, fn in [("快捷键", self.open_shortcut_settings), ("录制设置", self.open_recording_settings),
+                          ("控制诊断", self.diagnose_control),
                           ("工具路径", self.choose_tools)]:
             self.make_button(row, label, fn).pack(side="left", padx=(0, 7))
         self.make_button(row, "完成", body.master.destroy, style="Primary.TButton").pack(side="right")
@@ -498,9 +547,15 @@ class Desktop:
                                    style="Stop.TButton" if mirror else "Primary.TButton",
                                    state="normal" if ready or mirror else "disabled")
         self.capture_action.configure(state="normal" if ready and "screenshot" not in self.busy else "disabled")
-        self.record_action.configure(text="停止录制" if record else "录制",
-                                     state="normal" if ready or record else "disabled")
-        active = sum(p.poll() is None for p in (*self.processes.values(), *self.recordings.values()))
+        finalizing = bool(d and d.serial in self.recordings and (
+            not record or self.recordings[d.serial] in self.stopping))
+        self.record_action.configure(text="保存中…" if finalizing else "停止录制" if record else "录制",
+                                     style="Stop.TButton" if record else "TButton",
+                                     state="normal" if (ready or record) and not finalizing else "disabled")
+        page = self.projection_keys.page
+        if page and page.window.winfo_exists():
+            page.sync_record_button()
+        active = sum(p.poll() is None for p in (*self.processes.values(), *self.recordings.values(), *self.app_windows.values()))
         if active > 1 or active > int(mirror) + int(record):
             if not self.stop_all.winfo_manager():
                 self.stop_all.pack(side="right")

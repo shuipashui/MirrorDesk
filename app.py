@@ -1,4 +1,5 @@
 import json
+import tempfile
 import shlex
 import os
 import queue
@@ -11,6 +12,8 @@ import ipaddress
 import posixpath
 from desktop import Desktop, Switch, FONT, BLUE, SLATE
 import mirror_window
+import wireless_qr
+import shot_editor
 from device_watch import DeviceWatch, read_status
 from projection_keys import ProjectionKeys
 import subprocess
@@ -202,6 +205,7 @@ class MirrorDesk(Desktop, tk.Tk):
         self.media_grace = 0
         self.device_watch = DeviceWatch(self.events)
         self.processes = {}
+        self.app_windows = {}
         self.audio_processes = {}
         self.audio_pending = {}
         self.audio_enabled = {}
@@ -213,9 +217,11 @@ class MirrorDesk(Desktop, tk.Tk):
         self.recordings = {}
         self.stopping = set()
         self.recording_paths = {}
-        self.recording_settings = {}
+        self.recording_names = {}
+        self.pending_saves = 0
         self.recording_errors = {}
         self.screenshot_jobs = set()
+        self.last_capture = None
         self.action_buttons = {}
         self.clipboard_sync = tk.BooleanVar(value=False)
         self.last_local_clipboard = ""
@@ -361,6 +367,8 @@ class MirrorDesk(Desktop, tk.Tk):
                 button = self.make_button(row, caption, command, action_key=key[0] if key else None,
                                           style="Tool.TButton")
                 self.utility_buttons.append((button, key[0] if key else None))
+                if caption == "保存截图":
+                    button.bind("<Button-3>", lambda _: self.capture_screenshot(edit=True))
                 button.configure(width=12, cursor="hand2", padding=(p(7), p(5)))
                 button.grid(row=i//4, column=i%4, sticky="ew", padx=(0 if i%4 == 0 else p(7), 0),
                             pady=(p(6) if i >= 4 else 0, 0))
@@ -582,6 +590,9 @@ class MirrorDesk(Desktop, tk.Tk):
                 self.refresh_devices(silent=True)
         self.after(5000, self.usb_watch_tick)
 
+    def open_qr_pairing(self):
+        wireless_qr.show(self, lambda endpoint: self.connect_adb_endpoint(endpoint, CONNECTION_PAIRING))
+
     def open_pairing(self):
         dialog = self.new_dialog("pair")
         if dialog is None:
@@ -599,6 +610,8 @@ class MirrorDesk(Desktop, tk.Tk):
         pair_address = ttk.Entry(form, width=28); pair_address.grid(row=0, column=1, padx=8, pady=8)
         ttk.Label(form, text="6 位配对码").grid(row=1, column=0, sticky="w", padx=8, pady=8)
         pair_code = ttk.Entry(form, width=12); pair_code.grid(row=1, column=1, sticky="w", padx=8, pady=8)
+        self.make_button(form, "从图片填写", lambda: self.scan_qr_image(result, pair_address, pair_code),
+                         style="Link.TButton").grid(row=1, column=1, sticky="e")
         connect_address = ttk.Entry(form, width=28)
         ttk.Label(form, text="调试地址（IP:端口）").grid(row=2, column=0, sticky="w", padx=8, pady=8)
         connect_address.grid(row=2, column=1, padx=8, pady=8)
@@ -618,15 +631,18 @@ class MirrorDesk(Desktop, tk.Tk):
             pair_button.configure(state="disabled")
             result.configure(text="正在发送配对请求…")
             def work():
-                exit_code, output = CommandRunner(self.log).run([self.adb, "pair", canonical_pair, code], timeout=15)
+                try:
+                    ok = wireless_qr.pair(self.adb, canonical_pair, code) is not None
+                except (OSError, subprocess.TimeoutExpired):
+                    ok = False
                 def done():
                     if not dialog.winfo_exists():
                         return
                     pair_button.configure(state="normal")
-                    if exit_code == 0:
+                    if ok:
                         pair_code.delete(0, "end")
                         connect_address.focus_set()
-                    result.configure(text="配对成功，请再连接调试地址。" if exit_code == 0 else "配对失败：" + (output or "请检查地址、配对码和 Wi-Fi。"))
+                    result.configure(text="配对成功，请再连接调试地址。" if ok else "配对失败，请检查地址、配对码和 Wi-Fi。")
                 self.after(0, done)
             threading.Thread(target=work, daemon=True).start()
         def do_connect():
@@ -660,7 +676,7 @@ class MirrorDesk(Desktop, tk.Tk):
         pair_button.pack(side="left")
         pair_connect_button = ttk.Button(buttons, text="连接调试地址", style="Primary.TButton", command=do_connect)
         pair_connect_button.pack(side="left", padx=8)
-        ttk.Button(buttons, text="选择二维码图片…", command=lambda: self.scan_qr_image(result, pair_address, pair_code)).pack(side="left")
+        ttk.Button(buttons, text="生成二维码", command=lambda: (dialog.destroy(), self.open_qr_pairing())).pack(side="left")
         ttk.Button(buttons, text="关闭", command=dialog.destroy).pack(side="right")
 
     def scan_qr_image(self, result_label, address_entry, code_entry):
@@ -1160,14 +1176,18 @@ class MirrorDesk(Desktop, tk.Tk):
         self.set_network_hint(f"无线已就绪：{serial}（ADB/device）。现在可以拔掉 USB。", "ok")
 
     def build_command(self, device, recording=None):
-        input_mode = "uhid" if self.control_mode.get().startswith("HID") else "sdk"
         command = [self.scrcpy, "--serial", device.serial]
         if not recording:
-            if input_mode == "sdk" and self.prefer_text.get():
+            mode = self.keyboard_mode.get()
+            keyboard = "uhid" if mode == "phone" else "sdk"
+            mouse = "uhid" if self.control_mode.get().startswith("HID") else "sdk"
+            if mode in ("pc", "phone") and self.direct_client().is_file():
+                command[0] = str(self.direct_client())
+            if mode == "pc":
                 command.append("--prefer-text")
             command += ["--window-title", f"MirrorDesk · {device.model or device.serial}",
                         "--push-target=/sdcard/Download/",
-                        f"--keyboard={input_mode}", f"--mouse={input_mode}"]
+                        f"--keyboard={keyboard}", f"--mouse={mouse}"]
         if self.preset.get().startswith("流畅"):
             command += ["--max-size", "1280", "--max-fps", "30", "--video-bit-rate", "4M"]
         elif self.preset.get().startswith("低延迟"):
@@ -1480,6 +1500,11 @@ class MirrorDesk(Desktop, tk.Tk):
 
     def stop_all_sessions(self):
         stopped = 0
+        for process in list(self.app_windows.values()):
+            if process.poll() is None:
+                self.stopping.add(process)
+                mirror_window.close_video(process)
+                stopped += 1
         for serial, process in list(self.processes.items()):
             self.stop_audio(serial)
             if process.poll() is None:
@@ -1516,155 +1541,259 @@ class MirrorDesk(Desktop, tk.Tk):
             self.after(0, done)
         threading.Thread(target=work, daemon=True).start()
 
-    def capture_screenshot(self):
-        device = self.selected_device()
-        if not device:
-            return
-        if device.state != "device":
-            self.status.configure(text="无法截图：设备当前状态为 " + device.state)
-            return
-        if device.serial in self.screenshot_jobs:
-            self.status.configure(text="该设备正在保存截图，请稍候")
-            return
+    @staticmethod
+    def capture_name(device, extension):
         model = re.sub(r"[^\w-]+", "_", device.model or "").strip("_")[:64] or "Android"
-        filename = f"{model}_{datetime.now():%Y%m%d_%H%M%S}.png"
-        path = filedialog.asksaveasfilename(
-            title="保存截图", initialfile=filename, defaultextension=".png",
-            filetypes=[("PNG 图片", "*.png")], confirmoverwrite=True)
-        if not path:
+        return f"{model}_{datetime.now():%Y%m%d_%H%M%S}.{extension}"
+
+    def capture_screenshot(self, *, edit=False):
+        device = self.selected_device()
+        if not device or device.state != "device" or device.serial in self.screenshot_jobs or "screenshot" in self.busy:
             return
-        if not path.lower().endswith(".png"):
-            path += ".png"
-            if Path(path).exists() and not messagebox.askyesno("保存截图", f"{path} 已存在，是否覆盖？"):
-                return
         self.screenshot_jobs.add(device.serial)
-        self.set_action_busy("screenshot", True)
-        self.status.configure(text="正在保存截图…")
+        self.set_action_busy("screenshot", True, "正在截图…")
+        name = self.capture_name(device, "png")
+        command = [self.adb, "-s", device.serial, "exec-out", "screencap", "-p"]
+        owner = self.winfo_id()
+        result_queue = queue.SimpleQueue()
+
         def work():
             try:
-                result = subprocess.run([self.adb, "-s", device.serial, "exec-out", "screencap", "-p"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                if result.returncode != 0 or not result.stdout.startswith(b"\x89PNG"):
-                    reason = decode_output(result.stderr) or "未返回 PNG 数据"
-                    self.log(f"截图失败[{device.serial}]: {reason}")
-                    self.after(0, lambda: self.status.configure(text="截图失败：" + reason))
-                    return
-                Path(path).write_bytes(result.stdout)
-                self.log(f"截图已保存: {path}")
-                self.after(0, lambda: self.status.configure(text="截图已保存：" + Path(path).name))
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                error_text = str(exc)
-                self.log(f"截图失败[{device.serial}]: {error_text}")
-                self.after(0, lambda: self.status.configure(text="截图失败：" + error_text))
-            finally:
-                self.screenshot_jobs.discard(device.serial)
-                self.after(0, lambda: self.set_action_busy("screenshot", False))
+                result = subprocess.run(command, capture_output=True, timeout=15,
+                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                data = result.stdout
+                if result.returncode or not data.startswith(b"\x89PNG\r\n\x1a\n") or not data.endswith(b"IEND\xaeB\x60\x82"):
+                    raise ValueError("没有收到完整的 PNG，请检查手机连接")
+            except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+                result_queue.put((None, False, str(exc)))
+                return
+            copied = False
+            try:
+                bitmap = shot_editor.dib(shot_editor.decode(data))
+                for attempt in range(5):
+                    if shot_editor.put_clipboard(owner, bitmap):
+                        copied = True
+                        break
+                    if attempt < 4:
+                        time.sleep(.045)
+            except Exception:
+                pass  # The original PNG can still be saved.
+            result_queue.put((data, copied, None))
+
+        def complete(target=None, dialog_error=None):
+            try:
+                data, copied, error = result_queue.get_nowait()
+            except queue.Empty:
+                self.after(16, complete, target, dialog_error)
+                return
+            if error:
+                self.finish_capture(device.serial, "截图失败：" + error)
+                if target:
+                    messagebox.showerror("截图失败", error)
+                return
+            self.offer_screenshot(device.serial, name, data, copied, edit, target, dialog_error)
+
+        def prompt():
+            # The native dialog may block Tk events. The worker uses no Tk calls.
+            try:
+                target = self.prompt_media_path(name)
+            except (tk.TclError, OSError) as exc:
+                complete(dialog_error=str(exc))
+            else:
+                complete(target)
+
         threading.Thread(target=work, daemon=True).start()
+        self.after(0, complete if edit else prompt)
+
+    def offer_screenshot(self, serial, name, data, copied, edit, target, dialog_error):
+        self.last_capture = (name, data)
+        self.edit_shot_button.configure(text="编辑截图" if copied else "未复制 · 编辑截图")
+        if not self.edit_shot_button.winfo_manager():
+            self.edit_shot_button.pack(side="right", before=self.status, padx=self.px(7))
+        if not copied:
+            self.log("未能复制图片，仍可保存截图或进入编辑器重新复制")
+        if edit:
+            self.finish_capture(serial, "已复制截图，正在编辑" if copied else "正在编辑新截图")
+            self.edit_last_screenshot()
+        elif target:
+            self.write_media(serial, target, data, copied)
+        else:
+            text = f"保存窗口无法打开：{dialog_error}" if dialog_error else "已取消保存截图"
+            self.finish_capture(serial, ("已复制到剪贴板 · " if copied else "") + text)
+
+    def edit_last_screenshot(self):
+        if not self.last_capture:
+            self.status.configure(text="请先截取手机画面")
+            return
+        name, data = self.last_capture
+        win = self.new_dialog(("edit", id(data)))
+        if win is not None:
+            try:
+                shot_editor.Editor(self, win, name, data)
+            except Exception as exc:
+                win.destroy()
+                messagebox.showerror("编辑截图", f"无法打开编辑器，请检查图像组件。\n{exc}")
+
+    def finish_capture(self, serial, text):
+        if serial is not None:
+            self.screenshot_jobs.discard(serial)
+            self.set_action_busy("screenshot", bool(self.screenshot_jobs))
+        self.status.configure(text=text)
+        self.log(text)
+
+    @staticmethod
+    def save_media(target, data):
+        # Avoid truncating a previous file on a failed copy or full disk.
+        source = data if isinstance(data, Path) else None
+        if source:
+            if source.resolve() == target.resolve():
+                return
+            try:
+                os.replace(source, target)
+                return
+            except OSError:
+                pass  # Cross-volume save
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+            temp = Path(stream.name)
+        try:
+            if source:
+                shutil.copyfile(source, temp)
+            else:
+                temp.write_bytes(data)
+            os.replace(temp, target)
+        finally:
+            temp.unlink(missing_ok=True)
+        if source:
+            try:
+                source.unlink()
+            except OSError:
+                pass  # Destination is already complete.
+
+    def prompt_media_path(self, name, *, video=False):
+        kind = "录制" if video else "截图"
+        ext = Path(name).suffix
+        key = "recording_directory" if video else "screenshot_directory"
+        folder = Path(self.config_data.get(key) or Path.home() / ("Videos" if video else "Pictures"))
+        # A separate tool owner prevents the native dialog from raising the dashboard.
+        owner = tk.Toplevel(self)
+        owner.withdraw()
+        owner.attributes("-alpha", 0)
+        if os.name == "nt":
+            owner.attributes("-toolwindow", True)
+        x, y = self.winfo_pointerxy()
+        owner.geometry(f"1x1{x:+d}{y:+d}")
+        owner.deiconify()
+        owner.update_idletasks()
+        try:
+            while True:
+                path = filedialog.asksaveasfilename(parent=owner, title="保存" + kind, initialfile=name,
+                        initialdir=str(folder if folder.is_dir() else Path.home()), defaultextension=ext,
+                        filetypes=[(ext[1:].upper(), "*" + ext)], confirmoverwrite=True)
+                if not path:
+                    return None
+                target = Path(path)
+                if target.suffix.lower() == ext:
+                    return target
+                messagebox.showwarning("文件格式", f"请使用 {ext} 扩展名", parent=owner)
+        finally:
+            owner.destroy()
+
+    def save_recording(self, name, data):
+        self.pending_saves += 1
+        try:
+            target = self.prompt_media_path(name, video=True)
+            if not target:
+                messagebox.showinfo("已保留录制", f"录制仍保留在：\n{data}")
+                self.finish_capture(None, f"已保留录制：{data}")
+                return
+        except (tk.TclError, OSError) as exc:
+            self.finish_capture(None, f"保存窗口无法打开：{exc}。录制保留在 {data}")
+            return
+        finally:
+            self.pending_saves -= 1
+        self.write_media(None, target, data)
+
+    def write_media(self, serial, target, data, copied=False):
+        video = isinstance(data, Path)
+        kind = "录制" if video else "截图"
+        key = "recording_directory" if video else "screenshot_directory"
+        self.pending_saves += 1
+
+        def finish(text):
+            self.pending_saves -= 1
+            self.finish_capture(serial, ("已复制到剪贴板 · " if copied else "") + text)
+
+        def work():
+            try:
+                self.save_media(target, data)
+            except OSError as exc:
+                msg = f"{kind}保存失败：{exc}" + (f"\n原文件保留在 {data}" if video else "")
+                self.after(0, lambda: (finish(msg), messagebox.showerror("保存失败", msg)))
+                return
+            def done():
+                self.config_data[key] = str(target.parent)
+                self.save_config()
+                finish(f"{kind}已保存：{target}")
+            self.after(0, done)
+        threading.Thread(target=work, daemon=True).start()
+
+    def record_format(self):
+        return "mkv" if self.config_data.get("recording_format") == "mkv" else "mp4"
 
     def record_screen(self):
         device = self.selected_device()
-        if not device:
+        if not device or device.state != "device" or device.serial in self.recordings:
             return
-        if device.state != "device":
-            self.status.configure(text="无法录制：设备当前状态为 " + device.state)
+        ext = self.record_format()
+        name = self.capture_name(device, ext)
+        folder = Path.home() / "Videos" / APP_NAME / "待保存"
+        path = folder / f"{Path(name).stem}_{uuid.uuid4().hex[:10]}.{ext}"
+        limit = self.config_data.get("recording_limit", 0)
+        settings = RecordingSettings(str(path), ext, limit if type(limit) is int and 0 <= limit <= 86400 else 0,
+                                     bool(self.config_data.get("recording_audio", False)))
+        serial = device.serial
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            self.recording_paths[serial] = settings.path
+            self.recording_names[serial] = name
+            self.recording_errors[serial] = []
+            self.recordings[serial] = self.launch_scrcpy(self.build_command(device, settings), serial, "录制")
+        except OSError as exc:
+            self.recording_paths.pop(serial, None)
+            self.recording_names.pop(serial, None)
+            self.recording_errors.pop(serial, None)
+            self.status.configure(text=f"录制启动失败：{exc}")
             return
-        if device.serial in self.recordings and self.recordings[device.serial].poll() is None:
-            self.status.configure(text="该设备正在录制，请先停止当前录制")
+        self.status.configure(text="正在录制，再次点击录制按钮停止并另存")
+        self.update_device_row(serial)
+
+    def open_recording_settings(self, device=None):
+        body = self.dialog_body("录制设置")
+        if body is None:
             return
-        self.open_recording_settings(device)
-
-    def open_recording_settings(self, device):
-        default_dir = self.config_data.get("recording_directory") or str(Path.home() / "Videos" / APP_NAME)
-        default_format = self.config_data.get("recording_format", "mp4").lower()
-        if default_format not in ("mp4", "mkv"):
-            default_format = "mp4"
-        dialog = self.new_dialog(("recording", device.serial))
-        if dialog is None:
-            return
-        dialog.title("录制设置")
-        dialog.resizable(False, False)
-        dialog.transient(self)
-        body = ttk.Frame(dialog, padding=18)
-        body.pack(fill="both", expand=True)
-        ttk.Label(body, text="独立录制会话", style="Section.TLabel").pack(anchor="w")
-        ttk.Label(body, text=f"设备：{device.label}", style="Sub.TLabel", wraplength=self.px(450)).pack(anchor="w", pady=(4, 12))
-        form = ttk.Frame(body, style="Card.TFrame")
-        form.pack(fill="x")
-        format_value = tk.StringVar(value=default_format.upper())
-        duration_value = tk.StringVar(value=str(self.config_data.get("recording_duration", 60)))
-        audio_value = tk.BooleanVar(value=bool(self.config_data.get("recording_audio", False)))
-        directory_value = tk.StringVar(value=default_dir)
-        filename_value = tk.StringVar()
-
-        def refresh_filename(*_args):
-            extension = format_value.get().lower()
-            safe_model = re.sub(r"[^A-Za-z0-9_-]+", "_", device.model or "android").strip("_") or "android"
-            filename_value.set(f"{safe_model}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.{extension}")
-
-        ttk.Label(form, text="格式").grid(row=0, column=0, padx=8, pady=7, sticky="w")
-        format_box = ttk.Combobox(form, textvariable=format_value, state="readonly", values=["MP4", "MKV"], width=12)
-        format_box.grid(row=0, column=1, padx=8, pady=7, sticky="w")
-        format_box.bind("<<ComboboxSelected>>", refresh_filename)
-        ttk.Label(form, text="录制时长（秒）").grid(row=1, column=0, padx=8, pady=7, sticky="w")
-        ttk.Entry(form, textvariable=duration_value, width=14).grid(row=1, column=1, padx=8, pady=7, sticky="w")
-        Switch(form, "录制设备声音", audio_value).grid(row=2, column=1, padx=8, pady=7, sticky="w")
-        ttk.Label(form, text="保存目录").grid(row=3, column=0, padx=8, pady=7, sticky="w")
-        ttk.Entry(form, textvariable=directory_value, width=40).grid(row=3, column=1, padx=8, pady=7, sticky="w")
-        ttk.Button(form, text="选择…", command=lambda: directory_value.set(filedialog.askdirectory(initialdir=directory_value.get()) or directory_value.get())).grid(row=3, column=2, padx=(0, 8), pady=7)
-        ttk.Label(form, text="自动文件名").grid(row=4, column=0, padx=8, pady=7, sticky="w")
-        ttk.Label(form, textvariable=filename_value, style="Sub.TLabel", wraplength=self.px(330)).grid(row=4, column=1, columnspan=2, padx=8, pady=7, sticky="w")
-        refresh_filename()
-        result = ttk.Label(body, text="", style="Sub.TLabel", wraplength=self.px(450))
-        result.pack(anchor="w", pady=(12, 4))
-        buttons = ttk.Frame(body, style="Card.TFrame")
-        buttons.pack(fill="x", pady=(8, 0))
-        start_button = ttk.Button(buttons, text="开始录制", style="Primary.TButton")
-        start_button.pack(side="left")
-        ttk.Button(buttons, text="取消", command=dialog.destroy).pack(side="right")
-
-        def start():
+        fmt = tk.StringVar(value=self.record_format().upper())
+        duration = tk.StringVar(value=str(self.config_data.get("recording_limit", 0)))
+        audio = tk.BooleanVar(value=bool(self.config_data.get("recording_audio", False)))
+        ttk.Label(body, text="视频格式").pack(anchor="w")
+        ttk.Combobox(body, values=("MP4", "MKV"), textvariable=fmt, state="readonly").pack(fill="x", pady=(4, 12))
+        ttk.Label(body, text="自动停止（秒），填 0 为手动停止").pack(anchor="w")
+        ttk.Entry(body, textvariable=duration).pack(fill="x", pady=(4, 10))
+        Switch(body, "录制设备声音", audio).pack(anchor="w")
+        ttk.Label(body, text="录制结束后再选择保存位置。", style="Sub.TLabel").pack(anchor="w", pady=10)
+        def apply():
             try:
-                duration = int(duration_value.get().strip())
-                if not 1 <= duration <= 86400:
+                seconds = int(duration.get())
+                if not 0 <= seconds <= 86400:
                     raise ValueError
             except ValueError:
-                result.configure(text="录制时长必须是 1-86400 秒之间的整数")
+                messagebox.showwarning("录制时长", "请输入 0 到 86400 的整数", parent=body.master)
                 return
-            if device.serial in self.recordings:
-                result.configure(text="已有录制任务，请等待它结束")
-                return
-            if not directory_value.get().strip():
-                result.configure(text="请选择保存目录")
-                return
-            directory = Path(directory_value.get().strip()).expanduser()
-            try:
-                directory.mkdir(parents=True, exist_ok=True)
-            except OSError as exc:
-                result.configure(text="无法创建保存目录：" + str(exc))
-                return
-            recording_format = format_value.get().lower()
-            path = directory / filename_value.get()
-            if path.exists():
-                result.configure(text="自动文件名已存在，请稍后重试")
-                refresh_filename()
-                return
-            settings = RecordingSettings(str(path), recording_format, duration, audio_value.get())
-            self.config_data.update({"recording_directory": str(directory), "recording_format": recording_format,
-                                     "recording_duration": duration, "recording_audio": audio_value.get()})
+            self.config_data.update(recording_limit=seconds, recording_format=fmt.get().lower(),
+                                    recording_audio=audio.get())
             self.save_config()
-            self.recording_settings[device.serial] = settings
-            self.recording_paths[device.serial] = settings.path
-            self.recording_errors[device.serial] = []
-            self.log("开始录制（独立会话）: " + settings.path)
-            try:
-                self.recordings[device.serial] = self.launch_scrcpy(self.build_command(device, settings), device.serial, "录制")
-            except OSError as exc:
-                result.configure(text=f"录制启动失败：{exc}")
-                return
-            self.status.configure(text=f"正在录制：{Path(settings.path).name}")
-            self.update_device_row(device.serial)
-            dialog.destroy()
-
-        start_button.configure(command=start)
+            body.master.destroy()
+        self.make_button(body, "保存设置", apply, style="Primary.TButton").pack(fill="x")
+        self.center_window(body.master)
 
     def stop_recording(self):
         device = self.selected_device()
@@ -1676,6 +1805,7 @@ class MirrorDesk(Desktop, tk.Tk):
         if process in self.stopping or process.poll() is not None:
             return
         self.stopping.add(process)
+        self.update_actions()
         def work():
             try:
                 if os.name == "nt":
@@ -1692,9 +1822,12 @@ class MirrorDesk(Desktop, tk.Tk):
                 process.wait(timeout=8)
             except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
                 if process.poll() is None:
-                    self.log(f"录制停止失败，等待设定时长结束：{exc}")
-                    self.after(0, lambda: self.status.configure(text="请等待定时录制完成，避免文件损坏"))
-                    self.stopping.discard(process)
+                    self.log(f"录制停止失败，保留原文件：{exc}")
+                    def retry():
+                        self.stopping.discard(process)
+                        self.update_actions()
+                        self.status.configure(text="未能停止录制，请再次点击停止")
+                    self.after(0, retry)
         threading.Thread(target=work, daemon=True).start()
 
     def launch_scrcpy(self, command, serial, kind="投屏"):
@@ -1707,6 +1840,9 @@ class MirrorDesk(Desktop, tk.Tk):
             startup.wShowWindow = subprocess.SW_HIDE
         env = os.environ.copy()
         env["ADB"] = self.adb
+        if command[0] == str(self.direct_client()) and "--prefer-text" in command:
+            # Use the synchronous paste handler only with our desktop IME client.
+            env["SCRCPY_SERVER_PATH"] = str(self.direct_client().with_name("scrcpy-server-ime"))
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    stdin=subprocess.DEVNULL, text=False, creationflags=flags,
                                    startupinfo=startup, env=env)
@@ -1728,12 +1864,22 @@ class MirrorDesk(Desktop, tk.Tk):
         code = process.wait()
         if code not in (0, None):
             self.log(f"scrcpy[{serial}][{kind}] 已退出，返回码={code}")
+        verified = None
         if kind == "录制":
             try:
-                self.verify_recording(serial, code)
+                verified = self.verify_recording(serial, code)
             except OSError as exc:
                 self.log(f"无法检查录制文件：{exc}")
         def finish():
+            if kind == "应用投屏":
+                key = next((k for k, proc in self.app_windows.items() if proc is process), None)
+                if key is not None:
+                    self.app_windows.pop(key)
+                    ok = not code or process in self.stopping
+                    self.status.configure(text="应用窗口已关闭" if ok else "应用投屏失败，请检查手机是否支持副屏或查看运行日志")
+                    self.update_actions()
+                self.stopping.discard(process)
+                return
             if kind == "声音":
                 self.audio_exited(serial, process, code)
                 return
@@ -1749,6 +1895,12 @@ class MirrorDesk(Desktop, tk.Tk):
                     self.status.configure(text="投屏已结束" if success else "投屏异常退出，请查看运行日志")
             self.stopping.discard(process)
             self.update_device_row(serial)
+            if kind == "录制":
+                name = self.recording_names.pop(serial, None)
+                self.recording_paths.pop(serial, None)
+                self.recording_errors.pop(serial, None)
+                if verified and name:
+                    self.save_recording(name, verified)
         if not self.closing:
             self.after(0, finish)
 
@@ -1773,7 +1925,7 @@ class MirrorDesk(Desktop, tk.Tk):
             self.after(0, lambda: self.status.configure(text="录制失败：视频文件无效"))
             return
         self.log(f"录制文件已完成并通过本地检查: {path} ({size} bytes)。{detail}")
-        self.after(0, lambda: self.status.configure(text=f"录制完成：{output.name}（{size} bytes）"))
+        return output
 
     @staticmethod
     def check_recording_container(path):
@@ -1813,14 +1965,14 @@ class MirrorDesk(Desktop, tk.Tk):
             return "scrcpy: " + detail
         return f"scrcpy 返回码={exit_code}" if exit_code not in (0, None) else "请检查保存目录权限、磁盘空间和设备连接。"
 
-    def run_device_command(self, device, command, action_key=None, status="正在执行设备命令…", callback=None):
+    def run_device_command(self, device, command, action_key=None, status="正在执行设备命令…", callback=None, timeout=30):
         if not device or device.state != "device":
             self.status.configure(text="当前设备不可用，请选择已连接并授权的手机")
             return
         if action_key:
             self.set_action_busy(action_key, True, status)
         def work():
-            code, output = CommandRunner(self.log).run([self.adb, "-s", device.serial] + command, timeout=30)
+            code, output = CommandRunner(self.log).run([self.adb, "-s", device.serial] + command, timeout=timeout)
             def done():
                 if action_key:
                     self.set_action_busy(action_key, False)
@@ -2008,6 +2160,8 @@ class MirrorDesk(Desktop, tk.Tk):
         self.keyboard_last = None
         self.keyboard_pinned = False
         dialog.title("键盘输入 · " + (device.model or device.serial))
+        if os.name == "nt":
+            dialog.attributes("-toolwindow", True)
         dialog.attributes("-alpha", .85)
         def close_keyboard(_event=None):
             self.remember_keyboard()
@@ -2082,6 +2236,57 @@ class MirrorDesk(Desktop, tk.Tk):
         self.keyboard_clear.grid(row=0, column=1, padx=p(7), sticky="ns")
         self.keyboard_submit.grid(row=0, column=2, sticky="ns")
         mirror_window.bind_composition_font(editor, FONT, input_points)
+        # Dispatch in order so a following Backspace cannot overtake Ctrl+A.
+        pending = []
+        keycodes = {"BackSpace": "67", "Delete": "112", "space": "62",
+                    "Left": "21", "Right": "22", "Up": "19", "Down": "20"}
+
+        def dispatch():
+            if not pending or not dialog.winfo_exists():
+                return
+            process, command = pending[0]
+            current = self.selected_device_silent()
+            if (self.closing or self.processes.get(device.serial) is not process or process.poll() is not None
+                    or not current or current.serial != device.serial or current.state != "device"
+                    or not editor.winfo_viewable() or editor.focus_get() is not editor):
+                pending.clear()
+                return
+
+            def done(code, output):
+                if not dialog.winfo_exists():
+                    return
+                pending.pop(0)
+                if code or any(x in output.lower() for x in ("exception", "error", "denied", "unknown", "usage:")):
+                    pending.clear()
+                    hint.configure(text="按键失败，查看日志")
+                elif pending:
+                    dispatch()
+            self.run_device_command(device, command, callback=done, timeout=3)
+
+        def remote_edit(event):
+            if event.state & (1 | 8 | 0x20000) or editor.compare("end-1c", "!=", "1.0"):
+                return
+            if event.state & 4:
+                if event.keysym.lower() != "a":
+                    return
+                command = ["shell", "cmd", "input", "keycombination", "113", "29"]
+            elif event.keysym in keycodes:
+                command = ["shell", "input", "keyevent", keycodes[event.keysym]]
+            else:
+                return
+            current = self.selected_device_silent()
+            if not current or current.serial != device.serial or current.state != "device":
+                return
+            process = self.processes.get(device.serial)
+            if not process or process.poll() is not None or mirror_window.composing(editor):
+                return
+            if len(pending) < 8:
+                pending.append((process, command))
+                if len(pending) == 1:
+                    dispatch()
+            return "break"
+
+        editor.bind("<KeyPress>", remote_edit)
         editor.bind("<Control-Return>", send)
         editor.bind("<Control-KP_Enter>", send)
         editor.bind("<<Modified>>", content_changed)
@@ -2095,7 +2300,11 @@ class MirrorDesk(Desktop, tk.Tk):
             if self.keyboard_submit.cget("text") != label:
                 self.keyboard_submit.configure(text=label)
             self.position_keyboard()
-            dialog.after(200 if active else 500, follow)
+            dialog.follow_timer = dialog.after(200 if active else 500, follow)
+        def stop_follow(event):
+            if event.widget is dialog and getattr(dialog, "follow_timer", None):
+                dialog.after_cancel(dialog.follow_timer)
+        dialog.bind("<Destroy>", stop_follow, add=True)
         follow()
 
     def remember_keyboard(self):
@@ -2142,6 +2351,8 @@ class MirrorDesk(Desktop, tk.Tk):
             self.center_window(win, 360, 112)
         self.keyboard_anchor = bounds
         if force:
+            if owner and not mirror_window.foreground(hwnd):
+                mirror_window.bring_forward(owner)
             win.deiconify()
         if os.name == "nt" and (moving or force):
             win.update_idletasks()
@@ -2152,8 +2363,11 @@ class MirrorDesk(Desktop, tk.Tk):
         if force:
             win.lift()
             self.keyboard_editor.focus_force()
-        elif hwnd and mirror_window.foreground(hwnd):
-            mirror_window.raise_sidebar(win)
+        if os.name == "nt":
+            top = mirror_window.user.GetAncestor(win.winfo_id(), 2)
+            front = mirror_window.user.GetForegroundWindow()
+            active = bool(owner and front in (owner, top))
+            mirror_window.follow_foreground(top, owner, active)
 
     def send_files(self, paths=None):
         device = self.selected_device()
@@ -2459,6 +2673,9 @@ class MirrorDesk(Desktop, tk.Tk):
         if self.closing:
             return
         if self.clipboard_sync.get():
+            if os.name == "nt" and mirror_window.user.IsClipboardFormatAvailable(8):
+                self.after(1800, self.clipboard_sync_tick)
+                return
             device = self.selected_device_silent()
             if device and device.state == "device":
                 try:
@@ -2476,6 +2693,10 @@ class MirrorDesk(Desktop, tk.Tk):
     def on_close(self):
         """Close child windows and active scrcpy sessions before destroying Tk."""
         if self.closing:
+            return
+        if self.screenshot_jobs or self.pending_saves:
+            self.status.configure(text="请先完成截图或视频保存")
+            self.bell()
             return
         if "file_transfer" in self.busy:
             self.status.configure(text="文件正在发送，请等待完成后再关闭")
@@ -2496,7 +2717,7 @@ class MirrorDesk(Desktop, tk.Tk):
         self.sidebar.close()
         for serial in list(self.audio_processes):
             self.stop_audio(serial)
-        for process in list(self.processes.values()):
+        for process in (*self.processes.values(), *self.app_windows.values()):
             try:
                 if process.poll() is None:
                     mirror_window.close_video(process)
@@ -2508,6 +2729,8 @@ class MirrorDesk(Desktop, tk.Tk):
                     child.destroy()
                 except tk.TclError:
                     pass
+        for timer in self.tk.call("after", "info"):
+            self.after_cancel(timer)
         self.destroy()
 
     def pull_device_clipboard(self, device):
@@ -2521,6 +2744,8 @@ class MirrorDesk(Desktop, tk.Tk):
             self.clipboard_pull_in_progress = False
 
     def set_local_clipboard(self, text):
+        if os.name == "nt" and mirror_window.user.IsClipboardFormatAvailable(8):
+            return
         self.clipboard_clear(); self.clipboard_append(text); self.update()
         self.last_local_clipboard = text
         self.status.configure(text="已同步手机剪贴板到电脑")
@@ -2536,7 +2761,7 @@ class MirrorDesk(Desktop, tk.Tk):
             self.unbind(sequence, _funcid)
         self.shortcut_bindings = []
         actions = {"mirror": self.start_mirror, "screenshot": self.capture_screenshot,
-                   "record": self.record_screen, "fullscreen": self.toggle_video_fullscreen}
+                   "record": self.toggle_recording, "fullscreen": self.toggle_video_fullscreen}
         for action, sequence in configured.items():
             if action in actions and isinstance(sequence, str) and sequence.startswith("<"):
                 try:
@@ -2554,7 +2779,7 @@ class MirrorDesk(Desktop, tk.Tk):
         dialog.title("快捷键配置"); dialog.resizable(False, False); dialog.transient(self)
         body = ttk.Frame(dialog, padding=16); body.pack(fill="both", expand=True)
         current = self.config_data.get("shortcuts", {})
-        fields = [("mirror", "开始投屏"), ("screenshot", "保存截图"), ("record", "开始录制"), ("fullscreen", "投屏全屏")]
+        fields = [("mirror", "开始投屏"), ("screenshot", "保存截图"), ("record", "开始 / 停止录制"), ("fullscreen", "投屏全屏")]
         values = {}
         for row, (key, label) in enumerate(fields):
             ttk.Label(body, text=label).grid(row=row, column=0, sticky="w", padx=(0, 12), pady=5)

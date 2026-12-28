@@ -18,6 +18,7 @@ if os.name == "nt":
     imm.ImmGetContext.restype = wt.HANDLE
     imm.ImmReleaseContext.argtypes = [wt.HWND, wt.HANDLE]
     imm.ImmGetCompositionFontW.argtypes = [wt.HANDLE, ct.POINTER(LogFont)]
+    imm.ImmGetCompositionStringW.argtypes = [wt.HANDLE, wt.DWORD, ct.c_void_p, wt.DWORD]
     imm.ImmSetCompositionFontW.argtypes = [wt.HANDLE, ct.POINTER(LogFont)]
 
     class MonitorInfo(ct.Structure):
@@ -28,6 +29,8 @@ if os.name == "nt":
     dwm.DwmGetWindowAttribute.argtypes = [wt.HWND, wt.DWORD, ct.c_void_p, wt.DWORD]
     user.GetAncestor.argtypes = [wt.HWND, wt.UINT]
     user.GetAncestor.restype = wt.HWND
+    user.GetWindow.argtypes = [wt.HWND, wt.UINT]
+    user.GetWindow.restype = wt.HWND
     user.SetParent.argtypes = [wt.HWND, wt.HWND]
     user.SetParent.restype = wt.HWND
     user.GetParent.argtypes = [wt.HWND]
@@ -108,19 +111,62 @@ def prepare_sidebar(widget):
             user.SetWindowLongW(hwnd, -20, style | 0x08000000)  # WS_EX_NOACTIVATE
 
 
-def raise_sidebar(widget):
-    if os.name == "nt":
-        hwnd = user.GetAncestor(widget.winfo_id(), 2)
-        if hwnd:
-            # HWND_TOP, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE. No global topmost flag.
-            user.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x13)
+def follow_foreground(hwnd, video, active):
+    """SDL and Tk are separate processes. HWND_TOP alone can leave Tk behind a browser."""
+    if not hwnd:
+        return
+    pinned = bool(user.GetWindowLongW(hwnd, -20) & 8)  # WS_EX_TOPMOST
+    if pinned != bool(active):
+        # Switch bands only on transitions and never take keyboard focus.
+        user.SetWindowPos(hwnd, -1 if active else -2, 0, 0, 0, 0, 0x13)
+    if not active and pinned and video:
+        user.SetWindowPos(hwnd, video, 0, 0, 0, 0, 0x13)
 
 
-def sidebar_bounds(process):
+def stack_sidebar(widget, process, keyboard=None):
+    """Follow the video's Z order without pinning the bar above unrelated apps."""
+    video = getattr(process, "_video_hwnd", None)
+    if os.name != "nt" or not isinstance(video, int):
+        return
+    bar = user.GetAncestor(widget.winfo_id(), 2)
+    if not bar or not user.IsWindowVisible(video) or user.IsIconic(video):
+        return
+    front = user.GetForegroundWindow()
+    keys = (user.GetAncestor(keyboard.winfo_id(), 2)
+            if keyboard and keyboard.winfo_exists() and keyboard.winfo_ismapped() else None)
+    active = front == video or front == bar or (keys and front == keys)
+    if not user.IsWindowVisible(bar) or user.IsIconic(bar):
+        user.ShowWindow(bar, 4)  # SW_SHOWNOACTIVATE
+    follow_foreground(bar, video, active)
+    if not active and user.GetWindow(bar, 3) != video:  # GW_HWNDPREV
+        user.SetWindowPos(bar, video, 0, 0, 0, 0, 0x13)
+
+
+def sidebar_bounds(process, keyboard=None):
     hwnd = find_window(process)
-    if not hwnd or user.IsIconic(hwnd) or user.GetForegroundWindow() != hwnd or embedded(hwnd):
+    if not hwnd or user.IsIconic(hwnd) or embedded(hwnd):
         return None
+    front = user.GetForegroundWindow()
+    if front != hwnd:
+        pid = wt.DWORD()
+        user.GetWindowThreadProcessId(front, ct.byref(pid))
+        if pid.value == os.getpid() and not (keyboard and keyboard.winfo_exists() and keyboard.winfo_ismapped()
+                                             and front == user.GetAncestor(keyboard.winfo_id(), 2)):
+            return None
     return window_bounds(hwnd)
+
+
+def composing(editor):
+    if os.name != "nt":
+        return False
+    hwnd = editor.winfo_id()
+    context = imm.ImmGetContext(hwnd)
+    if not context:
+        return False
+    try:
+        return imm.ImmGetCompositionStringW(context, 8, None, 0) > 0  # GCS_COMPSTR
+    finally:
+        imm.ImmReleaseContext(hwnd, context)
 
 
 def window_bounds(hwnd):
@@ -304,8 +350,8 @@ def _shortcut(hwnd, keys):
     for release, sequence in ((False, keys), (True, reversed(keys))):
         for key in sequence:
             data = 1 | (user.MapVirtualKeyW(key, 0) << 16)
-            if key in (0x26, 0x28):
-                data |= 1 << 24  # Extended arrow keys, not numpad 8 and 2
+            if key in (35, 36, 37, 38, 39, 40, 46):
+                data |= 1 << 24  # Dedicated navigation keys, not the numeric keypad
             if release:
                 data |= 0xC0000000
             if not user.PostMessageW(hwnd, 0x101 if release else 0x100, key, data):

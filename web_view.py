@@ -109,8 +109,20 @@ class WebView:
         for i, (symbol, caption, _) in enumerate(app.sidebar.actions):
             if symbol == "power":
                 caption = "息屏 / 亮屏"
+            if symbol == "record":
+                caption = "开始 / 停止录制"
+                self.record_index = i
             self.add_button(bar, symbol, caption, lambda n=i: self.invoke(n))
+            if symbol == "camera":
+                self.toolbar_buttons[-1].bind("<Button-3>", lambda _, n=i: self.invoke(n, edit=True))
         self.add_button(bar, "phone", "完整画面 / 隐藏上下边缘", self.toggle_fit)
+        self.sync_record_button()
+
+    def sync_record_button(self):
+        serial = next((s for s, p in self.app.processes.items() if p is self.video.process), None)
+        active = self.app.running(self.app.recordings, serial)
+        self.toolbar_buttons[self.record_index].configure(
+            image=icon(self.app, "stop" if active else "record", self.app.px(18), "#ce3245"))
 
     def add_button(self, bar, symbol, hint, command):
         p = self.app.px
@@ -119,7 +131,7 @@ class WebView:
         button.pack(fill="both", expand=True)
         self.toolbar_buttons.append(button)
 
-    def invoke(self, i):
+    def invoke(self, i, edit=False):
         app = self.app
         process = self.video.process
         device = next((d for d in app.devices if app.processes.get(d.serial) is process), None)
@@ -127,7 +139,10 @@ class WebView:
             if app.option_serial != device.serial:
                 app.tree.selection_set(device.serial)
                 app.update_selection()
-            app.sidebar.actions[i][2]()
+            if edit:
+                app.capture_screenshot(edit=True)
+            else:
+                app.sidebar.actions[i][2]()
 
     def toggle_fit(self):
         self.trim = not self.trim
