@@ -10,6 +10,43 @@ import app_projection as projection
 
 
 class PanelWake(unittest.TestCase):
+    def test_panel_probe_rejects_ambiguous_or_logical_power(self):
+        self.assertIs(app.panel_state("powerMode=OFF"), True)
+        self.assertIs(app.panel_state(" powerMode: On"), False)
+        for text in ("powerMode=DOZE", "mWakefulness=Awake", "powerMode=ON\npowerMode=OFF", ""):
+            self.assertIsNone(app.panel_state(text))
+
+    def test_missing_ack_checks_panel_without_disabling_double_tap(self):
+        for result, expected in [("powerMode=OFF", True), ("", True), ("powerMode=ON", False)]:
+            video = Mock()
+            ui = Mock(closing=False, processes={"abc": video}, panel_off={"abc": True},
+                      panel_requests={}, option_serial="abc")
+            ui.after.side_effect = lambda ms, fn, *args: fn(*args)
+            ui.panel_confirmed.side_effect = lambda *args: app.MirrorDesk.panel_confirmed(ui, *args)
+            with patch.object(app.mirror_window, "set_screen_off", return_value=True), \
+                 patch.object(app.CommandRunner, "run", return_value=(0, result)), \
+                 patch("app.threading.Thread") as worker:
+                worker.return_value.start.side_effect = lambda: worker.call_args.kwargs["target"]()
+                app.MirrorDesk.request_panel(ui, "abc", video, True)
+            self.assertEqual(ui.panel_requests, {})
+            self.assertIs(ui.panel_off["abc"], expected)
+            ui.screen_off.set.assert_called_with(expected)
+            self.assertEqual(ui.panel_confirmed.called, result == "powerMode=OFF")
+
+    def test_double_tap_supersedes_late_probe(self):
+        video = Mock()
+        ui = Mock(closing=False, processes={"abc": video}, panel_off={"abc": True},
+                  panel_requests={}, devices=[app.Device("abc", "device", "Example")])
+        with patch.object(app.mirror_window, "set_screen_off", return_value=True):
+            app.MirrorDesk.request_panel(ui, "abc", video, True)
+        check = ui.after.call_args.args[1]
+        app.MirrorDesk.wake_phone(ui, "abc", video)
+        ui.run_device_command.call_args.kwargs["callback"](0, "")
+        ui.request_panel.assert_called_once_with("abc", video, False)
+        with patch("app.threading.Thread") as worker:
+            check()
+            worker.assert_not_called()
+
     @staticmethod
     def touch(stamp, action, node=3):
         return f"[   {stamp:.6f}] /dev/input/event{node}: EV_KEY   BTN_TOUCH   {action}\r\n".encode()
@@ -77,6 +114,7 @@ class PanelWake(unittest.TestCase):
             app.MirrorDesk.watch_power(ui, "abc", video)
             worker.assert_not_called()
             ui.panel_off["abc"] = True
+            ui.panel_requests["abc"] = (object(), True)
             ticks.pop()()
             job = worker.call_args.kwargs
             job["target"](*job["args"])
@@ -179,6 +217,7 @@ class AppWindows(unittest.TestCase):
         self.assertLess(int(wireless[-1][:-1]), int(large[-1][:-1]))
 
     def test_wake_only_and_session_check(self):
+        self.ui.panel_requests = {}
         self.assertEqual(app.wake_state("  mWakefulness=Dozing"), "Dozing")
         self.assertIsNone(app.wake_state("permission denied"))
         self.ui.devices = [self.device]

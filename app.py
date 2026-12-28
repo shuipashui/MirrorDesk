@@ -200,6 +200,19 @@ def wake_state(text):
     return match[1] if match else None
 
 
+# Android can stay Awake while scrcpy blanks the physical display.
+# Keep the rest of the SurfaceFlinger dump (including layer names) on the phone.
+PANEL_QUERY = ("dumpsys SurfaceFlinger | grep -ioE "
+               "'(^|[[:space:],])powerMode[[:space:]]*[:=][[:space:]]*[[:alnum:]_]+'")
+
+
+def panel_state(text):
+    modes = re.findall(r"\bpowerMode\s*[:=]\s*(\w+)", text, re.I)
+    if len(modes) != 1:  # Do not guess which display belongs to the phone.
+        return None
+    return {"OFF": True, "ON": False}.get(modes[0].upper())
+
+
 class MirrorDesk(Desktop, tk.Tk):
     def __init__(self):
         mirror_window.enable_dpi()
@@ -1269,13 +1282,15 @@ class MirrorDesk(Desktop, tk.Tk):
         device = next((d for d in self.devices if d.serial == serial and d.state == "device"), None)
         if not device or self.processes.get(serial) is not process:
             return
+        if self.panel_requests.get(serial, (None, False))[1]:
+            self.panel_requests.pop(serial)
         epoch = getattr(process, "_power_epoch", 0)
         def done(code, output):
             if self.closing or self.processes.get(serial) is not process:
                 return
             if epoch != getattr(process, "_power_epoch", 0) or serial in self.panel_requests:
                 return
-            if process and self.panel_off.get(serial):
+            if process and (self.panel_off.get(serial) or getattr(process, "_panel_unverified", False) is True):
                 self.request_panel(serial, process, False)
                 return
             if self.option_serial == serial:
@@ -1293,7 +1308,7 @@ class MirrorDesk(Desktop, tk.Tk):
             return not self.closing and self.processes.get(serial) is process and process.poll() is None
         def gesture_received(stop, epoch, detected):
             if (stop.is_set() or not active() or not self.panel_off.get(serial)
-                    or serial in self.panel_requests or epoch != getattr(process, "_power_epoch", 0)):
+                    or epoch != getattr(process, "_power_epoch", 0)):
                 return
             if detected:
                 self.log("检测到实体屏双击或唤醒手势，正在亮屏")
@@ -1335,13 +1350,15 @@ class MirrorDesk(Desktop, tk.Tk):
             nonlocal listener, listener_epoch
             running = active()
             epoch = getattr(process, "_power_epoch", 0)
-            blank = running and self.panel_off.get(serial) and serial not in self.panel_requests
+            pending = self.panel_requests.get(serial)
+            blank = running and self.panel_off.get(serial) and (not pending or pending[1])
             if listener and (not blank or epoch != listener_epoch):
                 listener.set()
                 listener = None
             if not running:
                 return
             if blank and listener is None:
+                self.log("开始监听实体屏双击和唤醒手势")
                 listener, listener_epoch = threading.Event(), epoch
                 threading.Thread(target=listen, args=(listener, epoch), daemon=True).start()
             down = mirror_window.video_click(process)
@@ -1373,6 +1390,7 @@ class MirrorDesk(Desktop, tk.Tk):
 
     def request_panel(self, serial, process, off):
         token = object()
+        action = "息屏" if off else "亮屏"
         process._power_epoch = object()
         self.panel_requests[serial] = (token, off)
         self.status.configure(text="正在关闭手机屏幕…" if off else "正在点亮手机屏幕…")
@@ -1390,15 +1408,44 @@ class MirrorDesk(Desktop, tk.Tk):
                     self.screen_off.set(not off)
                     self.status.configure(text="投屏窗口未就绪，请稍后重试")
                 return
-            self.after(3000, check)
+            self.log(f"手机{action}指令已发送，等待 scrcpy 确认")
+            self.after(900, check)
 
         def check():
-            if self.panel_requests.get(serial) == (token, off):
-                self.panel_requests.pop(serial)
-                self.panel_off[serial] = not off
-                if self.option_serial == serial:
-                    self.screen_off.set(not off)
-                    self.status.configure(text="未收到手机屏幕状态确认，请检查运行日志")
+            if not current():
+                return
+            def query():
+                code, output = CommandRunner(lambda _: None).run(
+                    [self.adb, "-s", serial, "shell", PANEL_QUERY], timeout=3)
+                if not self.closing:
+                    self.after(0, checked, panel_state(output) if code == 0 else None)
+            threading.Thread(target=query, daemon=True).start()
+
+        def current():
+            return (not self.closing and self.processes.get(serial) is process
+                    and self.panel_requests.get(serial) == (token, off))
+
+        def checked(actual):
+            if not current():
+                return
+            if actual == off:
+                self.log(f"手机{action}已通过 SurfaceFlinger 确认")
+                self.panel_confirmed(serial, process, off)
+                return
+            self.panel_requests.pop(serial)
+            process._panel_unverified = actual is None
+            if actual is None:
+                # A missing log line does not undo a successful physical blank.
+                # Keep the restore control and gesture listener available.
+                self.panel_off[serial] = off
+                message = f"{action}指令已发送，屏幕状态待确认，可右键“手机息屏”亮屏"
+            else:
+                self.panel_off[serial] = actual
+                message = f"手机{action}未生效，系统报告仍为{'息屏' if actual else '亮屏'}"
+            self.log(message)
+            if self.option_serial == serial:
+                self.screen_off.set(self.panel_off[serial])
+                self.status.configure(text=message)
         apply()
 
     def panel_confirmed(self, serial, process, off):
@@ -1408,7 +1455,9 @@ class MirrorDesk(Desktop, tk.Tk):
         if pending and pending[1] != off:
             return
         self.panel_requests.pop(serial, None)
-        process._power_epoch = object()
+        process._panel_unverified = False
+        if not off or not self.panel_off.get(serial):
+            process._power_epoch = object()
         self.panel_off[serial] = off
         if self.option_serial == serial:
             self.screen_off.set(off)
