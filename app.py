@@ -1298,10 +1298,10 @@ class MirrorDesk(Desktop, tk.Tk):
         self.run_device_command(device, ["shell", "input", "keyevent", "KEYCODE_WAKEUP"], callback=done, timeout=4)
 
     def watch_power(self, serial, process):
-        # Probe on first frame and clicks. Poll only while the physical panel is blanked.
-        previous = last_wake = None
+        # No periodic phone queries. Physical gestures use their own event stream.
+        previous = None
         clicked = busy = False
-        due = first = time.monotonic() + 1.5
+        first = time.monotonic() + 1.5
         last_click = 0
         listener = listener_epoch = None
         def active():
@@ -1322,19 +1322,16 @@ class MirrorDesk(Desktop, tk.Tk):
                 detected = False
             if not stop.is_set() and not self.closing:
                 self.after(0, gesture_received, stop, epoch, detected)
-        def receive(state, wake, timestamp, epoch):
-            nonlocal busy, previous, last_wake
+        def receive(state, epoch):
+            nonlocal busy, previous
             busy = False
             if not active() or not state or serial in self.panel_requests or epoch != getattr(process, "_power_epoch", 0):
                 return
-            if state in ("Asleep", "Dozing", "Dreaming") and wake:
+            if state in ("Asleep", "Dozing", "Dreaming"):
                 self.wake_phone(serial, process)
-            elif (state == "Awake" and self.panel_off.get(serial) and
-                  (previous in ("Asleep", "Dozing") or (timestamp and last_wake and timestamp != last_wake))):
-                self.request_panel(serial, process, False)
-            previous, last_wake = state, timestamp if self.panel_off.get(serial) else None
-        def probe(wake, epoch):
-            query = "dumpsys power | grep -E 'mWakefulness=|mLastWakeTime=' | head -n 2"
+            previous = state
+        def probe(epoch):
+            query = "dumpsys power | grep -m 1 'mWakefulness='"
             try:
                 if any(os.environ.get(k) for k in ("ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS", "ANDROID_ADB_SERVER_PORT")):
                     _, text = CommandRunner(lambda _: None).run([self.adb, "-s", serial, "shell", query], timeout=3)
@@ -1343,10 +1340,9 @@ class MirrorDesk(Desktop, tk.Tk):
             except (OSError, EOFError):
                 text = ""
             if not self.closing:
-                stamp = re.search(r"mLastWakeTime=(\d+)", text)
-                self.after(0, receive, wake_state(text), wake, stamp[1] if stamp else None, epoch)
+                self.after(0, receive, wake_state(text), epoch)
         def tick():
-            nonlocal clicked, busy, due, first, last_click
+            nonlocal clicked, busy, first, last_click
             nonlocal listener, listener_epoch
             running = active()
             epoch = getattr(process, "_power_epoch", 0)
@@ -1366,13 +1362,13 @@ class MirrorDesk(Desktop, tk.Tk):
             click = down and not clicked and (previous != "Awake" or now - last_click > 5)
             clicked = down
             startup = first and now >= first
-            if not busy and (click or startup or (self.panel_off.get(serial) and now >= due)):
+            if startup:
+                first = None
+            if not busy and (click or (startup and not blank)):
                 if click:
                     last_click = now
-                if startup:
-                    first = None
-                busy, due = True, now + 2
-                threading.Thread(target=probe, args=(bool(click or (startup and not blank)), epoch), daemon=True).start()
+                busy = True
+                threading.Thread(target=probe, args=(epoch,), daemon=True).start()
             self.after(32, tick)
         tick()
 

@@ -10,6 +10,34 @@ import app_projection as projection
 
 
 class PanelWake(unittest.TestCase):
+    def test_blank_idle_never_probes_but_video_click_wakes_sleeping_phone(self):
+        video = Mock()
+        video.poll.return_value = None
+        ui = Mock(closing=False, processes={"abc": video}, panel_off={"abc": True}, panel_requests={})
+        ticks = []
+        def schedule(delay, fn, *args):
+            if delay:
+                ticks.append(fn)
+            else:
+                fn(*args)
+        ui.after.side_effect = schedule
+        with patch.dict(os.environ, {}, clear=True), \
+             patch("app.time.monotonic", side_effect=[10, 10, 12, 20, 3600, 3601, 7200]), \
+             patch.object(app.mirror_window, "video_click", side_effect=[False]*4 + [True, False]), \
+             patch("app.threading.Thread") as worker, \
+             patch("app.read_status", return_value="mWakefulness=Asleep") as query:
+            app.MirrorDesk.watch_power(ui, "abc", video)
+            for _ in range(3):
+                ticks.pop()()
+            worker.assert_called_once()  # Only the gesture listener.
+            ticks.pop()()
+            task = worker.call_args.kwargs
+            task["target"](*task["args"])
+            query.assert_called_once()
+            ui.wake_phone.assert_called_once_with("abc", video)
+            ticks.pop()()
+            self.assertEqual(worker.call_count, 2)
+
     def test_panel_probe_rejects_ambiguous_or_logical_power(self):
         self.assertIs(app.panel_state("powerMode=OFF"), True)
         self.assertIs(app.panel_state(" powerMode: On"), False)
