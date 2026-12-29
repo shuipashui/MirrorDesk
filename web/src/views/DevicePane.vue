@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { provide, ref } from "vue";
+import { computed, provide, ref, watch } from "vue";
 import { sessionKey, type Session } from "../session";
+import { useWorkbench } from "../workbench";
 import Studio from "./Studio.vue";
 import DeviceShell from "../components/Device/DeviceShell.vue";
 import DeviceLogcat from "../components/Device/DeviceLogcat.vue";
@@ -24,20 +25,38 @@ const tabs = [
   { title: "Logcat", component: DeviceLogcat },
 ];
 const phone = props.session.phone;
+const studio = ref();
+const { group } = useWorkbench();
+const role = computed(() => group.active.value.indexOf(props.session));
+watch(role, (v) => {
+  if (v >= 0) manager.value = false;
+});
+const sidebar = props.session.sidebar;
+function manage() {
+  if (role.value >= 0) group.stop("打开设备管理，群控已停止");
+  manager.value = !manager.value;
+}
 const name =
   phone.name || props.session.client.device?.banner.model || phone.serial;
 </script>
 <template>
-  <section class="pane" :aria-label="name">
+  <section
+    class="pane"
+    :class="{ leader: role === 0, following: role > 0 }"
+    :aria-label="name"
+  >
     <header>
+      <small v-if="role >= 0" class="role">{{
+        role === 0 ? "主控" : "跟随"
+      }}</small>
       <strong :title="name + ' · ' + phone.serial">{{ name }}</strong>
       <small v-if="session.state.hid" title="已启用 HID 触控">HID</small>
-      <Studio connected />
+      <Studio ref="studio" connected />
       <button
         :class="{ on: manager }"
         title="设备管理"
         :aria-pressed="manager"
-        @click="manager = !manager"
+        @click="manage"
       >
         <v-icon size="18">mdi-tune</v-icon><span>设备管理</span>
       </button>
@@ -55,9 +74,22 @@ const name =
       </button>
     </header>
     <div class="body">
-      <div class="screen">
+      <div class="screen" :style="{ '--aspect': session.aspect.value }">
         <VideoContainer @failure="$emit('disconnect', $event)" />
-        <NavigationBar />
+        <NavigationBar
+          v-show="sidebar === 'on'"
+          @collapse="sidebar = 'off'"
+          @edit="studio.edit()"
+        />
+        <button
+          v-if="sidebar === 'off'"
+          class="restore"
+          title="展开侧栏"
+          aria-label="展开侧栏"
+          @click="sidebar = 'on'"
+        >
+          <v-icon size="16">mdi-chevron-left</v-icon>
+        </button>
       </div>
       <aside v-if="manager">
         <nav>
@@ -153,14 +185,41 @@ button:hover,
   position: relative;
 }
 .screen {
+  container-type: size;
+  justify-content: center;
   align-items: center;
   padding: 6px;
   gap: 4px;
   background: linear-gradient(130deg, #fbfdfc, #f4f8f7);
 }
 .screen :deep(.video-wrapper) {
-  flex: 1;
+  flex: 0 1 auto;
+  width: calc((100cqh - 6px) * var(--aspect) + 6px);
   min-width: 0;
+}
+.restore {
+  background: #e1efe9;
+  color: #1a6b58;
+  flex: none;
+  padding: 0;
+  width: 19px;
+  height: 54px;
+  border-radius: 0 9px 9px 0;
+}
+.leader {
+  border-color: #d0803b;
+  box-shadow: 0 0 0 1px #d0803b;
+}
+.leader .role {
+  background: #a44c1b;
+  color: white;
+}
+.following {
+  border-color: #479b86;
+}
+.following .role {
+  background: #176856;
+  color: white;
 }
 aside {
   display: flex;
@@ -203,7 +262,7 @@ nav button {
     resize: none;
     z-index: 1;
   }
-  header span {
+  header > button span {
     display: none;
   }
 }

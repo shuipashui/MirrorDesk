@@ -53,6 +53,7 @@ export class ScrcpyState {
     width = 0;
     height = 0;
     private _rotation = 0;
+    onAspect?: (ratio:number) => void;
     onVideoReady?: () => void;
     // 解码器和视频相关
     decoder: WebCodecsVideoDecoder | undefined = undefined;
@@ -107,6 +108,8 @@ export class ScrcpyState {
         if (this.region && (this.region[4] !== this.width || this.region[5] !== this.height)) {
             this.region = undefined;
         }
+        const [, , w, h] = this.region ?? [0, 0, this.width, this.height];
+        this.onAspect?.(this.rotation & 1 ? h / w : w / h);
         Object.assign(this.canvas.style, fitFrame(this.width, this.height, containerWidth,
             containerHeight, this.rotation, this.region));
     }
@@ -302,6 +305,7 @@ export class ScrcpyState {
         this.region=undefined;
         this.running = false;
         this.onVideoReady = undefined;
+        this.onAspect = undefined;
     }
 
     // 创建视频帧渲染器

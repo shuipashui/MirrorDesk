@@ -1,7 +1,22 @@
 <!-- Modified by MirrorDesk for simultaneous USB devices. -->
 <script setup lang="ts">
-import { ref, shallowRef, provide } from "vue";
+import {
+  computed,
+  onMounted,
+  onUnmounted,
+  ref,
+  shallowRef,
+  provide,
+} from "vue";
 import PairedDevices from "../components/Device/PairedDevices.vue";
+import SettingsPage from "./SettingsPage.vue";
+import ScreenControls from "./ScreenControls.vue";
+import {
+  createWorkbench,
+  workbenchKey,
+  columnsFor,
+  cursors,
+} from "../workbench";
 import logo from "../assets/logo.svg";
 import Studio from "./Studio.vue";
 import Welcome from "./Welcome.vue";
@@ -13,6 +28,54 @@ const picker = ref(),
 const supported = !!navigator.usb && !!window.VideoDecoder;
 const sessions = shallowRef<Session[]>([]);
 provide(sessionKey, createSession());
+const bench = createWorkbench(sessions);
+provide(workbenchKey, bench);
+const { group, cursor, columns } = bench;
+const ww = ref(window.innerWidth),
+  hh = ref(window.innerHeight);
+function size() {
+  ww.value = window.innerWidth;
+  hh.value = window.innerHeight;
+}
+const gridStyle = computed(() => ({
+  "--cols": focused.value
+    ? 1
+    : columnsFor(
+        ww.value,
+        hh.value - 48,
+        sessions.value.map((s) => s.aspect.value),
+        columns.value,
+      ),
+  "--mouse": cursors.find((c) => c[0] === cursor.value)?.[1] ?? "default",
+}));
+function escape(e: KeyboardEvent) {
+  if (e.key === "Escape" && group.active.value.length) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    group.stop();
+  }
+}
+function hide() {
+  if (document.hidden || document.fullscreenElement)
+    group.stop("已离开多屏视图，群控已停止");
+}
+function focus(id: number) {
+  group.stop("单独查看时已停止群控");
+  focused.value = focused.value ? undefined : id;
+}
+onMounted(() => {
+  window.addEventListener("resize", size);
+  window.addEventListener("keydown", escape, true);
+  document.addEventListener("visibilitychange", hide);
+  document.addEventListener("fullscreenchange", hide);
+});
+onUnmounted(() => {
+  group.stop();
+  window.removeEventListener("resize", size);
+  window.removeEventListener("keydown", escape, true);
+  document.removeEventListener("visibilitychange", hide);
+  document.removeEventListener("fullscreenchange", hide);
+});
 function update(next: Session[]) {
   if (
     next.length > sessions.value.length ||
@@ -20,6 +83,8 @@ function update(next: Session[]) {
     !next.some((s) => s.id === focused.value)
   )
     focused.value = undefined;
+  if (group.active.value.some((s) => !next.includes(s)))
+    group.stop("群控设备已断开，同步已停止");
   sessions.value = next;
 }
 </script>
@@ -31,18 +96,21 @@ function update(next: Session[]) {
       <div class="devices">
         <PairedDevices ref="picker" @sessions="update" />
       </div>
+      <SettingsPage />
+      <ScreenControls @grid="focused = undefined" />
       <button
         class="add"
         v-if="sessions.length"
         @click="picker.handleAddDevice()"
         title="添加 USB 设备"
       >
-        <v-icon size="18">mdi-plus</v-icon>添加设备
+        <v-icon size="18">mdi-plus</v-icon><span>添加设备</span>
       </button>
       <div v-show="!sessions.length">
         <Studio ref="studio" :connected="false" />
       </div>
       <v-btn
+        v-if="!sessions.length"
         icon
         variant="text"
         size="small"
@@ -67,9 +135,9 @@ function update(next: Session[]) {
     <div
       v-else
       class="stage grid"
+      :style="gridStyle"
       :class="{
         multi: sessions.length > 1 && !focused,
-        many: sessions.length > 4,
       }"
     >
       <DevicePane
@@ -79,7 +147,7 @@ function update(next: Session[]) {
         :session="s"
         :multi="sessions.length > 1"
         :focused="s.id === focused"
-        @focus="focused = focused ? undefined : s.id"
+        @focus="focus(s.id)"
         @disconnect="picker?.disconnect(s, $event)"
       />
     </div>
@@ -124,21 +192,11 @@ function update(next: Session[]) {
 }
 .grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: repeat(var(--cols), minmax(0, 1fr));
   grid-auto-rows: minmax(300px, 1fr);
   padding: 10px;
   gap: 10px;
   background: #ecf3f1;
-}
-@media (min-width: 720px) {
-  .multi {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-@media (min-width: 1230px) {
-  .multi.many {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
 }
 @media (max-width: 719px) {
   .grid {
@@ -148,6 +206,7 @@ function update(next: Session[]) {
   .multi {
     grid-auto-rows: minmax(380px, 1fr);
   }
+  .add span,
   .bar strong {
     display: none;
   }

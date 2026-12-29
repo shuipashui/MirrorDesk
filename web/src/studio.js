@@ -24,7 +24,7 @@ export function createStudio(state) {
     shots.value = [];
     selected.value = null;
   }
-  async function saveShot(blob, live = false, download = false) {
+  async function saveShot(blob, live = false, download = false, source = "") {
     const session = live ? state.scrcpy : null;
     const image = await createImageBitmap(blob);
     try {
@@ -43,6 +43,7 @@ export function createStudio(state) {
       if (download) saveAs(blob, "MirrorDesk-" + Date.now() + ".png");
       const shot = {
         url: URL.createObjectURL(blob),
+        source,
         time: new Date().toLocaleTimeString(),
         session: area ? null : session,
       };
@@ -127,7 +128,10 @@ export function createStudio(state) {
       for (const { packet, t } of events) {
         while (id === token && t > performance.now() - epoch)
           await new Promise((r) =>
-            setTimeout(r, Math.min(60, t - performance.now() + epoch)),
+            setTimeout(
+              r,
+              Math.max(1, Math.min(60, t - performance.now() + epoch)),
+            ),
           );
         if (id !== token || !valid() || document.hidden) break;
         await controller.injectTouch(packet);

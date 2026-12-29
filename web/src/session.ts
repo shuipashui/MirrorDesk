@@ -1,8 +1,9 @@
-import { inject, type InjectionKey } from "vue";
+import { ref, inject, type InjectionKey } from "vue";
 import type { AdbDaemonWebUsbDevice as Phone } from "@yume-chan/adb-daemon-webusb";
 import { AdbClient } from "./components/Scrcpy/adb-client";
 import { VideoRecorder } from "./components/Scrcpy/recorder";
 import { ScrcpyState } from "./components/Scrcpy/scrcpy-state";
+import { preference } from "./workbench";
 import { createStudio } from "./studio";
 import { useHid } from "./components/Scrcpy/display";
 
@@ -24,6 +25,10 @@ export function createSession(
   const state = new ScrcpyState(recorder, hid);
   return {
     id: ++nextId,
+    aspect: ref(0.48),
+    sidebar: phone?.raw.serialNumber
+      ? preference("sidebar:" + phone.serial, "on")
+      : ref("on"),
     phone,
     client,
     recorder,

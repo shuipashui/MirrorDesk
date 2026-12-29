@@ -1,9 +1,11 @@
 <script setup>
-import { ref, watch, onUnmounted, nextTick } from "vue";
+import { computed, ref, shallowRef, watch, onUnmounted, nextTick } from "vue";
+import { drawMark, tools } from "../annotations";
+import { useWorkbench } from "../workbench";
+const { group, sessions, metrics } = useWorkbench();
 import { useSession } from "../session";
 const { state, studio, phone } = useSession();
 const {
-  hidden,
   shots,
   selected,
   clearShots,
@@ -17,18 +19,7 @@ const {
   replay,
 } = studio;
 import { saveAs } from "file-saver";
-const quality = ref("normal"),
-  text = ref("");
-try {
-  quality.value = localStorage.getItem("md:quality") || "normal";
-} catch {}
-watch(quality, (v) => {
-  try {
-    localStorage.setItem("md:quality", v);
-  } catch {
-    notice.value = "无法保存设置";
-  }
-});
+const text = ref("");
 async function send() {
   try {
     await state.scrcpy.controller.setClipboard({
@@ -47,10 +38,45 @@ const dialog = ref(),
   tab = ref("截图"),
   canvas = ref(),
   tool = ref("框选"),
-  box = ref(),
-  marks = ref([]),
+  color = ref("#ff493e"),
+  weight = ref(4),
+  caption = ref(""),
+  zoom = ref(false),
+  marks = shallowRef([]),
+  undone = shallowRef([]),
+  reference = ref(""),
   compare = ref(false),
   split = ref(50);
+const drafts = new WeakMap();
+const box = computed(
+  () => marks.value.findLast((m) => m.type === "框选")?.rect,
+);
+function commit(mark) {
+  marks.value = [...marks.value, mark];
+  undone.value = [];
+  draw();
+}
+function history(redo = false) {
+  const [from, to] = redo ? [undone, marks] : [marks, undone];
+  if (!from.value.length || compare.value || drag) return;
+  to.value = [...to.value, from.value.at(-1)];
+  from.value = from.value.slice(0, -1);
+  draw();
+}
+function shortcut(e) {
+  if (
+    tab.value !== "截图" ||
+    !selected.value ||
+    !(e.ctrlKey || e.metaKey) ||
+    e.target.matches("input,textarea,select")
+  )
+    return;
+  const k = e.key.toLowerCase();
+  if (!["s", "z", "y", "c"].includes(k)) return;
+  e.preventDefault();
+  if (k === "s" || k === "c") output(k === "c");
+  else history(k === "y" || e.shiftKey);
+}
 const stats = ref([]),
   cropped = ref(false),
   ready = ref(false);
@@ -77,6 +103,7 @@ function sample() {
   };
   if (prev && p.frames >= prev.frames) {
     const dt = now - prev.now;
+    if (dt < 300) return;
     stats.value = [
       ...stats.value.slice(-59),
       [
@@ -89,15 +116,24 @@ function sample() {
   prev = p;
 }
 timer = setInterval(sample, 1000);
+watch(notice, (msg, _, cleanup) => {
+  if (!msg) return;
+  const timeout = setTimeout(() => {
+    notice.value = "";
+  }, 4600);
+  cleanup(() => clearTimeout(timeout));
+});
 function open() {
-  try {
-    quality.value = localStorage.getItem("md:quality") || "normal";
-  } catch {}
   sample();
   dialog.value.showModal();
   load();
 }
-defineExpose({ open });
+async function edit() {
+  tab.value = "截图";
+  open();
+  await capture();
+}
+defineExpose({ open, edit });
 const cancel = (e) => {
   if (e.key === "Escape" && mode.value) stop();
 };
@@ -130,6 +166,37 @@ async function capture() {
     notice.value = "截图失败，请等待画面加载";
   }
 }
+const capturing = ref(false);
+async function captureAll() {
+  capturing.value = true;
+  const owner = state.scrcpy;
+  const devices = [...sessions.value].sort(
+    (a, b) => Number(a.state === state) - Number(b.state === state),
+  );
+  try {
+    const result = await Promise.allSettled(
+      devices.map(async (s) => ({ s, blob: await s.state.decoder.snapshot() })),
+    );
+    let saved = 0;
+    for (const item of result) {
+      if (!owner || owner !== state.scrcpy) return;
+      if (item.status !== "fulfilled" || !item.value.blob) continue;
+      const { s, blob } = item.value;
+      await saveShot(
+        blob,
+        s.state === state,
+        false,
+        s.phone.name || s.phone.serial,
+      );
+      saved++;
+    }
+    notice.value = "已截取 " + saved + " / " + devices.length + " 台手机";
+  } catch {
+    notice.value = "部分画面未就绪，请稍后再试";
+  } finally {
+    capturing.value = false;
+  }
+}
 async function add(e) {
   const files = Array.from(e.target.files).slice(0, 12);
   e.target.value = "";
@@ -140,12 +207,14 @@ async function add(e) {
       notice.value = "请选择有效图片，最大 1600 万像素";
     }
 }
-watch([selected, tab], () => {
-  box.value = null;
-  marks.value = [];
+watch(selected, (current, previous) => {
+  if (previous) drafts.set(previous, [marks.value, undone.value]);
+  [marks.value, undone.value] = drafts.get(current) ?? [[], []];
   compare.value = false;
-  load();
+  zoom.value = false;
+  reference.value = shots.value.find((s) => s !== current)?.url || "";
 });
+watch([selected, tab, reference], load);
 async function load() {
   const id = ++version;
   image = other = drag = null;
@@ -154,7 +223,7 @@ async function load() {
   const a = new Image(),
     b = new Image();
   a.src = selected.value.url;
-  const second = shots.value.find((s) => s !== selected.value);
+  const second = shots.value.find((s) => s.url === reference.value);
   if (second) b.src = second.url;
   try {
     await a.decode();
@@ -190,18 +259,11 @@ function draw(clean = false) {
     g.fillRect(x, 0, g.lineWidth, h);
     return;
   }
-  g.strokeStyle = "#ff493e";
-  g.lineCap = "round";
-  for (const m of marks.value) {
-    if (m.type === "矩形") g.strokeRect(...m.rect);
-    else {
-      g.beginPath();
-      for (const p of m.path) g.lineTo(...p);
-      g.stroke();
-    }
-  }
-  if (box.value && !clean) {
-    const [x, y, b, d] = box.value;
+  for (const m of marks.value) if (m.type !== "框选") drawMark(g, m);
+  if (drag && drag.type !== "框选") drawMark(g, drag);
+  const selection = drag?.type === "框选" ? drag.rect : box.value;
+  if (selection && !clean) {
+    const [x, y, b, d] = selection;
     g.fillStyle = "#031b2699";
     g.beginPath();
     g.rect(0, 0, w, h);
@@ -220,26 +282,56 @@ function pointer(e) {
   const x = pos((e.clientX - r.left) / r.width, c.width),
     y = pos((e.clientY - r.top) / r.height, c.height);
   if (e.type === "pointerdown") {
+    if (drag || e.button !== 0) return;
+    const type = tool.value;
+    if (type === "文字" && !caption.value.trim()) {
+      notice.value = "请先输入文字，再点击图片放置";
+      return;
+    }
     c.setPointerCapture(e.pointerId);
-    drag = { type: tool.value, path: [[x, y]], rect: [x, y, 0, 0] };
-    if (tool.value !== "框选") marks.value.push(drag);
+    drag = {
+      type,
+      id: e.pointerId,
+      color: color.value,
+      width: Math.max(1.5, (Math.max(c.width, c.height) / 1300) * weight.value),
+      path: [[x, y]],
+      rect: [x, y, 0, 0],
+      label:
+        type === "序号"
+          ? 1 + marks.value.filter((m) => m.type === "序号").length
+          : caption.value.trim(),
+    };
   }
-  if (!drag) return;
+  if (!drag || e.pointerId !== drag.id) return;
+  if (e.type === "pointercancel" || e.type === "lostpointercapture") {
+    drag = null;
+    draw();
+    return;
+  }
   const [a, b] = drag.path[0];
-  drag.rect = [
-    Math.min(a, x),
-    Math.min(b, y),
-    Math.abs(x - a),
-    Math.abs(y - b),
-  ];
-  drag.path.push([x, y]);
-  if (drag.type === "框选")
-    box.value = drag.rect[2] > 4 && drag.rect[3] > 4 ? drag.rect : null;
-  if (e.type === "pointerup" || e.type === "pointercancel") drag = null;
+  const w = Math.abs(x - a),
+    h = Math.abs(y - b);
+  drag.rect = [Math.min(a, x), Math.min(b, y), w, h];
+  if (drag.type === "画笔") drag.path.push([x, y]);
+  else drag.path[1] = [x, y];
+  if (e.type === "pointerup") {
+    const mark = drag;
+    drag = null;
+    if (
+      ["文字", "序号"].includes(mark.type) ||
+      (["箭头", "画笔"].includes(mark.type)
+        ? w + h > 2 || mark.path.length > 4
+        : w > 3 && h > 3)
+    ) {
+      commit(mark);
+      return;
+    }
+  }
   draw();
 }
 function region() {
   if (
+    !image ||
     !box.value ||
     selected.value?.session !== state.scrcpy ||
     state.width !== image.width ||
@@ -248,6 +340,7 @@ function region() {
     notice.value = "请用当前方向的完整投屏截图重新框选";
     return;
   }
+  group.stop("切换局部投屏，群控已停止");
   state.region = [...box.value, state.width, state.height];
   state.updateVideoContainer();
   cropped.value = true;
@@ -259,7 +352,7 @@ function restore() {
   state.updateVideoContainer();
 }
 async function output(copy) {
-  if (!image) return;
+  if (!image || drag || compare.value) return;
   draw(true);
   const c = canvas.value,
     out = document.createElement("canvas");
@@ -274,6 +367,10 @@ async function output(copy) {
   out.getContext("2d").drawImage(c, x, y, w, h, 0, 0, w, h);
   draw();
   const blob = await new Promise((r) => out.toBlob(r));
+  if (!blob) {
+    notice.value = "导出失败，请缩小图片后重试";
+    return;
+  }
   if (!copy) return saveAs(blob, "MirrorDesk-" + Date.now() + ".png");
   try {
     await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
@@ -292,6 +389,13 @@ function series(i) {
 }
 </script>
 <template>
+  <span
+    v-if="connected && metrics === 'yes' && stats.length"
+    class="live"
+    title="浏览器渲染帧率与视频码率"
+  >
+    {{ stats.at(-1)[0] }} FPS · {{ stats.at(-1)[1] }} Mb/s
+  </span>
   <button v-if="mode" class="stop" @click="stop">
     ■ {{ mode === "play" ? "停止回放" : "停止录制" }}
   </button>
@@ -299,13 +403,13 @@ function series(i) {
   <button class="entry" @click="open">
     <v-icon size="17">mdi-view-grid-outline</v-icon> 工具
   </button>
-  <dialog ref="dialog" aria-label="工具工作台">
+  <dialog @keydown="shortcut" ref="dialog" aria-label="工具工作台">
     <div v-if="phone" class="owner">
       {{ phone.name || "Android 手机" }} · {{ phone.serial }}
     </div>
     <header>
       <button
-        v-for="t of ['截图', '手势', '性能', '工具栏', '输入']"
+        v-for="t of ['截图', '手势', '性能', '输入']"
         :class="{ on: t === tab }"
         @click="tab = t"
       >
@@ -314,12 +418,22 @@ function series(i) {
       <button disabled class="remote" title="远程分享尚未开放">
         <v-icon size="16">mdi-cast</v-icon> 远程分享 · 筹备中
       </button>
+      <button v-if="notice" class="feedback" role="status" @click="notice = ''">
+        {{ notice }} ×
+      </button>
       <button class="end" aria-label="关闭" @click="dialog.close()">✕</button>
     </header>
     <section v-if="tab === '截图'">
       <div class="row">
         <button v-if="connected" :disabled="!ready" class="on" @click="capture">
           截取全屏
+        </button>
+        <button
+          v-if="connected && sessions.length > 1"
+          :disabled="capturing || !ready"
+          @click="captureAll"
+        >
+          <v-icon size="16">mdi-camera-burst</v-icon>多机截图
         </button>
         <label
           >导入图片<input
@@ -340,52 +454,116 @@ function series(i) {
           清空历史
         </button>
       </div>
-      <div v-if="selected && !compare" class="row">
+      <div class="row editbar" v-if="selected && !compare">
         <button
-          v-for="t of ['框选', '画笔', '矩形']"
-          :class="{ on: t === tool }"
-          @click="tool = t"
+          title="撤销 Ctrl+Z"
+          aria-label="撤销"
+          :disabled="!marks.length"
+          @click="history()"
         >
-          {{ t }}
+          <v-icon size="17">mdi-undo</v-icon>
         </button>
         <button
-          @click="
-            marks.pop();
-            draw();
-          "
+          title="重做 Ctrl+Y"
+          aria-label="重做"
+          :disabled="!undone.length"
+          @click="history(true)"
         >
-          撤销
+          <v-icon size="17">mdi-redo</v-icon>
         </button>
-        <button
-          v-if="box"
-          @click="
-            box = null;
-            draw();
-          "
-        >
+        <button @click="zoom = !zoom">
+          {{ zoom ? "适应窗口" : "原始大小" }}
+        </button>
+        <template v-if="tool !== '框选'">
+          <input
+            v-if="tool !== '马赛克'"
+            type="color"
+            v-model="color"
+            title="标注颜色"
+            aria-label="标注颜色"
+          />
+          <select v-if="tool !== '遮盖'" v-model="weight" aria-label="标注粗细">
+            <option
+              v-for="(label, i) in ['细', '中', '粗', '特粗']"
+              :value="[2, 4, 7, 11][i]"
+            >
+              {{ label }}
+            </option>
+          </select>
+          <input
+            v-if="tool === '文字'"
+            v-model="caption"
+            placeholder="输入文字后点图放置"
+            maxlength="100"
+            aria-label="标注文字"
+          />
+        </template>
+        <button v-if="box" @click="commit({ type: '框选', rect: null })">
           清除选区
         </button>
         <button v-if="selected.session" :disabled="!box" @click="region">
           局部投屏
         </button>
-        <button class="end" @click="output(true)">复制</button
-        ><button class="on" @click="output(false)">下载</button>
+        <button class="end" @click="output(true)" title="复制 Ctrl+C">
+          复制
+        </button>
+        <button class="on" @click="output(false)" title="下载 Ctrl+S">
+          <v-icon size="15">mdi-download</v-icon>下载
+        </button>
       </div>
-      <p v-if="compare">
-        左侧为所选截图，右侧为其余截图中最新的一张（缩放对齐）<input
-          aria-label="对比分界"
-          type="range"
-          v-model="split"
-        />
-      </p>
-      <div class="stage" v-show="selected">
-        <canvas
-          ref="canvas"
-          @pointerdown="pointer"
-          @pointermove="pointer"
-          @pointerup="pointer"
-          @pointercancel="pointer"
-        />
+      <div class="row" v-if="compare">
+        <span>左侧为当前原图，右侧对比</span>
+        <select class="refpicker" v-model="reference" aria-label="选择对比图片">
+          <option
+            v-for="(s, i) in shots.filter((s) => s !== selected)"
+            :value="s.url"
+          >
+            {{ i + 1 }} · {{ s.source }} {{ s.time }}
+          </option>
+        </select>
+        <input aria-label="对比分界" type="range" v-model="split" />
+      </div>
+      <div v-show="selected" class="workspace">
+        <div class="palette" v-if="!compare">
+          <button
+            v-for="(icon, t) of tools"
+            :key="t"
+            :class="{ on: t === tool }"
+            @click="tool = t"
+            :title="t"
+          >
+            <v-icon size="18">{{ icon }}</v-icon
+            >{{ t }}
+          </button>
+        </div>
+        <div class="stage" :class="{ zoom: zoom && !compare }">
+          <canvas
+            ref="canvas"
+            @pointerdown="pointer"
+            @pointermove="pointer"
+            @pointerup="pointer"
+            @pointercancel="pointer"
+            @lostpointercapture="pointer"
+          />
+        </div>
+      </div>
+      <div class="status" v-if="selected">
+        <span v-if="box && !compare"
+          >选区 {{ box[2] }} × {{ box[3] }} px · 复制与下载仅导出选区</span
+        >
+        <span v-else-if="compare">拖动滑块对比原图</span>
+        <span v-else>{{
+          tool === "框选"
+            ? "拖动框选裁剪范围"
+            : tool === "马赛克"
+              ? "拖动添加马赛克，敏感信息建议用遮盖"
+              : tool === "序号"
+                ? "点击添加连续编号"
+                : tool === "文字"
+                  ? "输入文字后点击放置"
+                  : "拖动画面添加标注"
+        }}</span>
+        <span>{{ shots.length }} / 12</span>
       </div>
       <div v-if="!selected" class="empty">
         <v-icon size="42">mdi-image-multiple-outline</v-icon>
@@ -398,13 +576,14 @@ function series(i) {
           :class="{ on: selected === s }"
           @click="selected = s"
         >
-          <img :src="s.url" />{{ s.time }}
+          <img :src="s.url" /><span
+            v-if="s.source"
+            class="source"
+            :title="s.source"
+            >{{ s.source }}</span
+          >{{ s.time }}
         </button>
       </div>
-      <p>
-        仅在本页保留最近 12
-        张。切换图片会清除标注，框选后复制或下载选区。局部投屏仅改变显示，录屏仍保留全屏。
-      </p>
     </section>
     <section v-else-if="tab === '手势'">
       <h2>手势录制</h2>
@@ -427,6 +606,7 @@ function series(i) {
           :disabled="!count || !!mode || !ready"
           @click="
             dialog.close();
+            group.stop('回放期间已停止群控');
             replay();
           "
         >
@@ -482,45 +662,6 @@ function series(i) {
         发送到手机
       </button>
     </section>
-    <section v-else>
-      <h2>投屏画质</h2>
-      <p>下次连接生效，分辨率与帧率为上限。</p>
-      <div class="row">
-        <button
-          v-for="(name, k) in {
-            economy: '省流 960p · 30',
-            normal: '均衡 1920p · 30',
-            fluid: '流畅 1920p · 60',
-          }"
-          :class="{ on: quality === k }"
-          @click="quality = k"
-        >
-          {{ name.replace("p", " px") }}
-        </button>
-      </div>
-      <h2>投屏快捷工具</h2>
-      <p>勾选要隐藏的工具，偏好保存在当前浏览器。导航、全屏和录屏始终可用。</p>
-      <div class="row">
-        <label
-          v-for="name of [
-            '截图',
-            '隐私模式',
-            '旋转',
-            '通知栏',
-            '音量 + ',
-            '音量 -',
-            '电源',
-          ]"
-          ><input v-model="hidden" type="checkbox" :value="name" /> 隐藏{{
-            name
-          }}</label
-        >
-      </div>
-      <button @click="hidden = []">恢复默认</button>
-    </section>
-    <p v-if="notice" role="status">
-      {{ notice }} <button @click="notice = ''">知道了</button>
-    </p>
   </dialog>
 </template>
 <style scoped>
@@ -544,6 +685,13 @@ dialog label {
   background: #ad3442;
   color: white;
 }
+.live {
+  white-space: nowrap;
+  font-size: 11px;
+  color: #337563;
+  font-variant-numeric: tabular-nums;
+  padding: 0 4px;
+}
 .owner {
   margin: 0 0 10px;
   font-size: 13px;
@@ -552,13 +700,13 @@ dialog label {
 }
 dialog {
   margin: auto;
-  width: min(840px, 96vw);
+  width: min(1040px, 96vw);
   max-height: 94dvh;
   overflow: auto;
   border: none;
   border-radius: 20px;
   color: #16372e;
-  padding: 18px;
+  padding: 14px 18px;
   box-shadow: 0 30px 100px #061e2740;
 }
 dialog::backdrop {
@@ -575,7 +723,7 @@ header,
 }
 header {
   border-bottom: 1px solid #e7eeeb;
-  padding-bottom: 14px;
+  padding-bottom: 9px;
 }
 dialog button.remote:disabled {
   opacity: 1;
@@ -622,7 +770,9 @@ button:disabled {
 }
 canvas {
   max-width: 100%;
-  max-height: 44dvh;
+  max-height: 100%;
+  object-fit: contain;
+  flex: none;
   touch-action: none;
   cursor: crosshair;
 }
@@ -632,13 +782,14 @@ canvas {
   margin: 10px 0;
 }
 .strip button {
+  flex: none;
   flex-direction: column;
   font-size: 11px;
   padding: 6px;
 }
 img {
-  width: 68px;
-  height: 50px;
+  width: 78px;
+  height: 42px;
   object-fit: contain;
 }
 p {
@@ -665,6 +816,100 @@ svg {
   display: block;
   width: 100%;
   height: 74px;
+}
+.workspace {
+  display: flex;
+  gap: 10px;
+  align-items: stretch;
+  min-width: 0;
+}
+.stage {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: safe center;
+  justify-content: safe center;
+  overflow: auto;
+  height: clamp(308px, calc(94dvh - 342px), 78dvh);
+  background: #172a2b;
+}
+.stage.zoom canvas {
+  max-width: none;
+  max-height: none;
+  flex: none;
+}
+.palette {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  background: #f0f6f4;
+  border-radius: 12px;
+  padding: 4px;
+}
+.palette button {
+  font-size: 11px;
+  flex-direction: column;
+  justify-content: center;
+  padding: 3px 8px;
+  gap: 1px;
+}
+.editbar button {
+  padding: 6px 10px;
+}
+select,
+.editbar input {
+  background: #f0f6f4;
+  font-size: 13px;
+  border: 1px solid #dbe8e4;
+  padding: 5px 8px;
+  border-radius: 8px;
+  appearance: auto;
+  min-width: 0;
+  max-width: 100%;
+}
+input[type="color"] {
+  padding: 1px;
+  width: 32px;
+  height: 30px;
+}
+.status {
+  font-size: 12px;
+  display: flex;
+  justify-content: space-between;
+  padding: 7px 1px;
+  color: #56726d;
+}
+.source {
+  overflow: hidden;
+  max-width: 90px;
+  text-overflow: ellipsis;
+}
+.strip {
+  margin: 0;
+}
+.strip button {
+  gap: 2px;
+}
+dialog .feedback {
+  background: #e5f7ed;
+  color: #145b4d;
+  white-space: normal;
+}
+@media (max-width: 650px) {
+  .workspace {
+    flex-direction: column;
+    gap: 6px;
+  }
+  .palette {
+    flex-direction: row;
+    overflow: auto;
+    justify-content: safe center;
+  }
+  .stage {
+    flex: auto;
+    height: 43dvh;
+  }
 }
 @media (max-width: 520px) {
   dialog {

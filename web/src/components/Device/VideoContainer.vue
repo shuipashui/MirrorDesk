@@ -2,13 +2,32 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted } from 'vue';
 import {
+    AndroidKeyCode,
     AndroidMotionEventAction,
     AndroidMotionEventButton,
     ScrcpyPointerId,
     type ScrcpySetClipboardControlMessage,
 } from '@yume-chan/scrcpy';
 import { useSession } from '../../session';
-const { client, state, studio } = useSession();
+import { useWorkbench } from '../../workbench';
+const session = useSession();
+const { client, state, studio } = session;
+const { group, mouseNav, indicator } = useWorkbench();
+const dot = ref<HTMLElement>();
+function showDot(e: PointerEvent) {
+    if (!dot.value || indicator.value !== 'yes') return;
+    const r = videoContainer.value.getBoundingClientRect();
+    const { style } = dot.value;
+    style.left = e.clientX - r.left + 'px';
+    style.top = e.clientY - r.top + 'px';
+    dot.value.animate(
+        [
+            { opacity: 1, scale: '.5' },
+            { opacity: 0, scale: '1.6' },
+        ],
+        { duration: 440 },
+    );
+}
 
 const { recordTouch } = studio;
 const emit = defineEmits(['failure']);
@@ -31,16 +50,13 @@ const isReady = () => touchPipelineReady() && document.activeElement === videoCo
 const isPointInCanvas = (clientX: number, clientY: number): boolean => {
     if (!state.canvas) return false;
     if (state.region) {
-        const [x,y,w,h] = state.region;
-        const pt = state.clientPositionToDevicePosition(clientX,clientY);
-        if(pt.x<x || pt.x>x+w || pt.y<y || pt.y>y+h) return false;
+        const [x, y, w, h] = state.region;
+        const pt = state.clientPositionToDevicePosition(clientX, clientY);
+        if (pt.x < x || pt.x > x + w || pt.y < y || pt.y > y + h) return false;
     }
     const rect = state.canvas.getBoundingClientRect();
     return (
-        clientX >= rect.left &&
-        clientX <= rect.right &&
-        clientY >= rect.top &&
-        clientY <= rect.bottom
+        clientX >= rect.left && clientX <= rect.right && clientY >= rect.top && clientY <= rect.bottom
     );
 };
 
@@ -50,7 +66,7 @@ const handleWheel = (e: WheelEvent) => {
     e.stopPropagation();
 
     const { x, y } = state.clientPositionToDevicePosition(e.clientX, e.clientY);
-    state.scrcpy?.controller!.injectScroll({
+    const packet = {
         videoWidth: state.width!,
         videoHeight: state.height!,
         pointerX: x,
@@ -58,17 +74,16 @@ const handleWheel = (e: WheelEvent) => {
         scrollX: -e.deltaX / 100,
         scrollY: -e.deltaY / 100,
         buttons: 0,
-    });
+    };
+    void state.scrcpy.controller.injectScroll(packet).catch(console.warn);
+    group.scroll(session, packet);
 };
 
 const injectTouch = (action: AndroidMotionEventAction, e: PointerEvent) => {
     if (!touchPipelineReady()) return;
 
-    if (state.hid && (action === AndroidMotionEventAction.HoverMove ||
-        action === AndroidMotionEventAction.HoverExit)) return;
     const { pointerType } = e;
-    const pointerId: bigint =
-        pointerType === 'mouse' ? ScrcpyPointerId.Finger : BigInt(e.pointerId);
+    const pointerId: bigint = pointerType === 'mouse' ? ScrcpyPointerId.Finger : BigInt(e.pointerId);
 
     const { x, y } = state.clientPositionToDevicePosition(e.clientX, e.clientY);
 
@@ -84,37 +99,33 @@ const injectTouch = (action: AndroidMotionEventAction, e: PointerEvent) => {
         buttons: e.buttons,
     };
     recordTouch(packet);
-    state.scrcpy?.controller?.injectTouch(packet);
+    void state.scrcpy.controller.injectTouch(packet).catch(console.warn);
+    group.touch(session, packet);
 };
 
 const handlePointerDown = (e: PointerEvent) => {
     if (!touchPipelineReady() || !isPointInCanvas(e.clientX, e.clientY)) return;
 
-    videoContainer.value?.focus({preventScroll: true});
+    videoContainer.value?.focus({ preventScroll: true });
     e.preventDefault();
     e.stopPropagation();
 
+    if (e.pointerType === 'mouse' && mouseNav.value === 'yes' && [1, 2].includes(e.button)) {
+        group.key(session, e.button === 2 ? AndroidKeyCode.AndroidBack : AndroidKeyCode.AndroidHome);
+        return;
+    }
+    showDot(e);
     (e.currentTarget as HTMLDivElement)?.setPointerCapture(e.pointerId);
     activePointers.add(e.pointerId);
     injectTouch(AndroidMotionEventAction.Down, e);
 };
 
 const handlePointerMove = (e: PointerEvent) => {
-    const isDragging = activePointers.has(e.pointerId);
-    if (isDragging) {
-        if (!touchPipelineReady()) return;
-    } else {
-        if (!isReady() || !isPointInCanvas(e.clientX, e.clientY)) return;
-    }
-
+    // These are finger events. Only an active drag has a position to send.
+    if (!activePointers.has(e.pointerId) || !touchPipelineReady()) return;
     e.preventDefault();
     e.stopPropagation();
-
-    const action = isDragging && e.buttons !== 0
-        ? AndroidMotionEventAction.Move
-        : AndroidMotionEventAction.HoverMove;
-
-    injectTouch(action, e);
+    injectTouch(AndroidMotionEventAction.Move, e);
 };
 
 const handlePointerUp = (e: PointerEvent) => {
@@ -137,13 +148,6 @@ const handlePointerUp = (e: PointerEvent) => {
     injectTouch(AndroidMotionEventAction.Up, e);
 };
 
-const handlePointerLeave = (e: PointerEvent) => {
-    if (!touchPipelineReady()) return;
-    if (activePointers.has(e.pointerId)) return;
-
-    injectTouch(AndroidMotionEventAction.HoverExit, e);
-};
-
 const handlePointerCancel = (e: PointerEvent) => {
     if (!touchPipelineReady()) return;
 
@@ -162,24 +166,19 @@ const handleLostPointerCapture = (e: PointerEvent) => {
 };
 
 const handleContextMenu = (e: MouseEvent) => {
-    if (!isReady() || !isPointInCanvas(e.clientX, e.clientY)) return;
-    e.preventDefault();
-};
-
-const sanitizeText = (text: string): string => {
-    return text;
+    if (isPointInCanvas(e.clientX, e.clientY)) e.preventDefault();
 };
 
 const handlePaste = async () => {
     if (!isReady() || !state.scrcpy || !state.scrcpy.controller) return;
     try {
         const clipboardText = await navigator.clipboard.readText();
-        const sanitizedText = sanitizeText(clipboardText);
+        if (!isReady()) return;
 
         const clipboardMessage: Omit<ScrcpySetClipboardControlMessage, 'type'> = {
             sequence: BigInt(0),
             paste: true,
-            content: sanitizedText,
+            content: clipboardText,
         };
 
         await state.scrcpy.controller.setClipboard(clipboardMessage);
@@ -189,7 +188,7 @@ const handlePaste = async () => {
 };
 
 const handleKeyEvent = (e: KeyboardEvent) => {
-    if (!isReady() || !state.keyboard || e.key === "Tab") return;
+    if (!isReady() || !state.keyboard || e.key === 'Tab') return;
     e.preventDefault();
     e.stopPropagation();
 
@@ -224,7 +223,18 @@ onMounted(() => {
         };
         void (async () => {
             state.setRendererContainer(videoContainer.value!);
-            state.onVideoReady = () => { pictureReady.value = true; };
+            state.onAspect = (ratio) => {
+                session.aspect.value = ratio;
+            };
+            let lastFrame = '';
+            state.onVideoReady = () => {
+                pictureReady.value = true;
+                const size = state.width + 'x' + state.height;
+                if (lastFrame && lastFrame !== size && group.active.value.includes(session)) {
+                    group.stop('设备画面尺寸改变，群控已停止');
+                }
+                lastFrame = size;
+            };
             const scrcpy = await state.start(device);
             if (!videoContainer.value || client.device !== device) return;
             if (!scrcpy) {
@@ -234,7 +244,6 @@ onMounted(() => {
             scrcpy.exited.then(() => fail('scrcpy 进程已退出'), fail);
         })().catch(fail);
     }
-
 });
 
 onUnmounted(() => {
@@ -258,10 +267,11 @@ onUnmounted(() => {
             @pointermove="handlePointerMove"
             @pointerup="handlePointerUp"
             @pointercancel="handlePointerCancel"
-            @pointerleave="handlePointerLeave"
             @lostpointercapture="handleLostPointerCapture"
             @contextmenu="handleContextMenu"
-        />
+        >
+            <i ref="dot" class="touch-dot"></i>
+        </div>
     </div>
 </template>
 
@@ -283,13 +293,26 @@ onUnmounted(() => {
     height: 100%;
     min-height: 0;
     background-color: rgba(24, 24, 27, 0.04);
-    cursor: crosshair;
+    cursor: var(--mouse, default);
     overflow: hidden;
     outline: none;
     touch-action: none;
     transition: background-color 0.35s ease;
 }
 
+.touch-dot {
+    position: absolute;
+    z-index: 2;
+    pointer-events: none;
+    opacity: 0;
+    translate: -50% -50%;
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    border: 2px solid white;
+    background: #12c79888;
+    box-shadow: 0 0 0 1px #145649;
+}
 .loading {
     position: absolute;
     font-size: 13px;
