@@ -105,7 +105,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-@tokenizer/token 0.3.0, cacheable-request 10.2.14, data-uri-to-buffer 4.0.1, keyv 4.5.4, punycode.js 2.3.1, readable-web-to-node-stream 3.0.2, yuv-buffer 1.0.1
+@tokenizer/token 0.3.0, cacheable-request 10.2.14, data-uri-to-buffer 4.0.1, keyv 4.5.4, punycode.js 2.3.1, qrcode-generator 2.0.4, readable-web-to-node-stream 3.0.2, yuv-buffer 1.0.1
 MIT
 
 @types/dom-webcodecs 0.1.13, @types/estree 1.0.6, @types/http-cache-semantics 4.0.4, @types/w3c-web-usb 1.0.14, @types/wicg-file-system-access 2020.9.8
