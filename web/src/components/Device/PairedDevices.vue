@@ -272,11 +272,14 @@ defineExpose({ handleAddDevice, openMenu, disconnect });
         <details v-if="issue.kind === 'busy'">
           <summary>已退出桌面版，仍无法连接？</summary>
           <p>
-            后台 ADB 可能仍占用
-            USB。先保存工作并关闭自动连接工具。如果电脑已安装
-            ADB，可在终端手动执行以下命令。
+            后台 ADB 可能仍占用 USB。先关闭自动连接工具，保存工作。
           </p>
-          <strong>这会断开所有手机的 ADB 调试和投屏。</strong>
+          <p>
+            <b>Windows 便携版</b>　双击解压目录里的「释放 USB.cmd」，确认后回到这里重试。
+            桌面版仍在运行时，直接点「切换到网页版」。
+          </p>
+          <strong>停止 ADB 会断开所有手机的调试和投屏。</strong>
+          <p>已配置 ADB 的电脑也可以在终端执行</p>
           <div class="command">
             <code>adb kill-server</code
             ><button @click="copyCommand">
@@ -284,7 +287,8 @@ defineExpose({ handleAddDevice, openMenu, disconnect });
             </button>
           </div>
           <p>
-            若仍失败，请重新插拔数据线，确认 Windows 已安装手机的 ADB 驱动。
+            提示找不到 adb？旧版便携包可在解压目录搜索 adb.exe，打开其所在文件夹，在地址栏输入
+            cmd 并回车，再执行上面的命令。
           </p>
         </details>
         <details v-if="issue.detail">

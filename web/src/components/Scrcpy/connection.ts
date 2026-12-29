@@ -67,7 +67,7 @@ export function diagnose(error: unknown, stage: Stage) {
     return issue(
       "busy",
       "无法独占 USB 接口",
-      "桌面投屏、开发工具或其他网页可能正在使用这台手机。请先断开它们的连接，再重试。",
+      "请关闭占用手机的其他网页或开发工具。使用 MirrorDesk 桌面版时，可点「切换到网页版」释放 USB。",
     );
   }
   return issue(

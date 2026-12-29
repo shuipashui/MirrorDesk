@@ -28,7 +28,7 @@ For Chinese input, open **设置 → 键盘与鼠标** to choose candidates on y
 1. [Open the web app](https://shuipashui.github.io/MirrorDesk/) in Chrome or Edge. Click **连接手机** (Connect phone), select your USB device and grant access.
 2. Choose **添加设备** (Add device) to tile screens or **群控** (Group control) to synchronize actions. Open **工具** (Tools) for screenshots, automation and file transfers.
 
-If USB is busy, close any desktop app or browser tab using that phone and click **重试连接** (Retry).
+If USB is busy, close competing apps or tabs. Choose **切换到网页版** in the desktop app or run **释放 USB.cmd** in the extracted folder. With older builds, run `adb kill-server` in Command Prompt from the folder containing `adb.exe`. This disconnects all ADB devices.
 
 <details>
 <summary>Run from source or build a Windows portable ZIP</summary>

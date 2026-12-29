@@ -44,6 +44,22 @@ def archive_package(package, output):
                 archive.write(path, path.relative_to(package.parent))
 
 
+def portable_commands(package):
+    # Keep batch content ASCII. %~dp0 resolves spaces and non-ASCII folders after moving the ZIP.
+    release = ('@echo off\nsetlocal DisableDelayedExpansion\n'
+               'start "" "%~dp0MirrorDesk.exe" --release-usb\n')
+    terminal = ('@echo off\nsetlocal DisableDelayedExpansion\n'
+                f'set "MD_TOOLS=%~dp0_internal\\{TOOLS}"\n'
+                'if not exist "%MD_TOOLS%\\adb.exe" (echo Missing bundled adb.exe & pause & exit /b 1)\n'
+                'pushd "%MD_TOOLS%" || exit /b 1\n'
+                'set "PATH=%MD_TOOLS%;%PATH%"\n'
+                'echo MirrorDesk ADB  -  Type exit to close.\n'
+                '"%SystemRoot%\\System32\\cmd.exe" /D /K adb.exe version\n'
+                'popd\n')
+    for name, script in (("释放 USB.cmd", release), ("ADB 终端.cmd", terminal)):
+        (package / name).write_text(script, encoding="ascii", newline="\r\n")
+
+
 def build():
     if sys.platform != "win32" or platform.machine() != "AMD64" or sys.maxsize < 2**32:
         raise SystemExit("Build with 64-bit Python on Windows x64.")
@@ -85,6 +101,7 @@ def build():
                 shutil.copyfile(license_file, package / "_internal" / "LICENSE_PYTHON.txt")
                 break
         shutil.copyfile(ROOT / "portable.txt", package / "使用说明.txt")
+        portable_commands(package)
         trim_runtime(package)
         subprocess.run([str(package / (NAME + ".exe")), "--check-runtime"],
                        cwd=package, check=True, timeout=30)

@@ -28,7 +28,7 @@
 1. 用 Chrome 或 Edge [打开网页版](https://shuipashui.github.io/MirrorDesk/)，点「连接手机」，在浏览器中选择 USB 设备并授权。
 2. 点「添加设备」并排投屏，点「群控」同步操作。想让别人用手机或电脑观看，打开「工具 → [远程分享](web/README.md#远程分享)」。
 
-如果 USB 被占用，先关闭占用这台手机的桌面投屏或其他网页，再点「重试连接」。
+**USB 被占用？** 关闭其他投屏工具。新版桌面端点「切换到网页版」，已退出时双击便携包里的「释放 USB.cmd」。旧版可搜索 `adb.exe`，在它所在文件夹的地址栏输入 `cmd`，回车后执行 `adb kill-server`。这会断开所有手机的调试连接。
 
 <details>
 <summary>从源码运行或打包 Windows 便携版</summary>

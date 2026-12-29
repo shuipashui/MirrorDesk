@@ -13,7 +13,7 @@ import traceback
 import tkinter as tk
 from tkinter import messagebox, filedialog
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 RELEASES = "https://github.com/shuipashui/MirrorDesk/releases/latest"
 LOG = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "MirrorDesk" / "exceptions.log"
 

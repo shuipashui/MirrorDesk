@@ -8,6 +8,7 @@ from sidebar import Sidebars
 import app_projection
 import phone_camera
 import desktop_share
+import usb_handoff
 import file_ops
 
 
@@ -194,6 +195,8 @@ class Desktop:
                  font=("Segoe UI", 17, "bold")).pack(side="left", padx=p(9))
         for caption, fn in [("设置", self.open_settings), ("工具箱", self.open_utilities_panel)]:
             self.make_button(header, caption, fn).pack(side="right", padx=(p(9), p(0)))
+        self.make_button(header, "切换到网页版", lambda: usb_handoff.confirm_switch(self),
+                         "退出桌面投屏，释放 USB 并打开网页版", style="Link.TButton").pack(side="right")
         self.stop_all = self.make_button(header, "停止全部", self.stop_all_sessions)
         tk.Frame(self, height=1, bg=LINE).pack(fill="x")
 

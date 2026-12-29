@@ -15,6 +15,7 @@ from desktop import PRESETS, Desktop, Switch, FONT, BLUE, AUDIO_MODES
 import region_picker
 import shell_tools
 import file_ops
+import usb_handoff
 import desktop_share
 import mirror_window
 import app_projection
@@ -233,6 +234,7 @@ class MirrorDesk(shell_tools.DesktopShell, SessionOptions, Desktop, tk.Tk):
         self.geometry(f"{width}x{height}")
         self.minsize(min(width, self.px(800)), min(height, self.px(540)))
         self.closing = False
+        self.switch_children = None
         self.devices = []
         self.events = queue.Queue()
         self.media_serial = self.media_timer = None
@@ -4320,13 +4322,20 @@ if __name__ == "__main__":
         decoder.close()
         raise SystemExit(0)
     serials = sys.argv[2:] if sys.argv[1:2] == ["--resume"] else ()
+    release_only = sys.argv[1:] == ["--release-usb"]
     instance = shell_tools.Instance()
     if not instance.primary:
+        if release_only:
+            messagebox.showinfo("释放 USB", "桌面版仍在运行。请在主窗口点「切换到网页版」，以免自动检测重新占用 USB。")
         raise SystemExit(0)
     shell_tools.install_logging()
     try:
+        if release_only:
+            raise SystemExit(0 if usb_handoff.run() else 1)
         app = MirrorDesk(serials)
         app.instance = instance
         app.mainloop()
+        if app.switch_children is not None:
+            usb_handoff.run(app.switch_children)
     finally:
         instance.close()
