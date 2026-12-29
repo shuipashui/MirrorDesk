@@ -1,56 +1,74 @@
-# MirrorDesk
+<p align="right"><a href="https://github.com/shuipashui/MirrorDesk/blob/main/README.md">简体中文</a></p>
 
-Control Android phones with your mouse and keyboard. Both versions support multiple devices, region mirroring, screenshot editing, recording and remote sharing. The interface is in Simplified Chinese.
+<p align="center">
+  <img src="web/src/assets/logo.svg" width="76" height="76" alt="">
+</p>
 
-| Version | [Download for Windows ↓](https://github.com/shuipashui/MirrorDesk/releases/latest/download/MirrorDesk-win64.zip) | [Open in browser ↗](https://shuipashui.github.io/MirrorDesk/) |
+<h1 align="center">MirrorDesk</h1>
+
+<p align="center">Mirror and control Android devices from your desktop or browser.</p>
+
+<p align="center">
+  <a href="https://github.com/shuipashui/MirrorDesk/releases/latest/download/MirrorDesk-win64.zip"><strong>Download for Windows</strong></a>
+  &nbsp; · &nbsp;
+  <a href="https://shuipashui.github.io/MirrorDesk/"><strong>Open in browser</strong></a>
+  &nbsp; · &nbsp;
+  <a href="https://github.com/shuipashui/MirrorDesk/releases">Releases</a>
+</p>
+
+## Choose an edition
+
+Both editions support multiple devices, region mirroring, screenshot annotation and screen recording. Invite someone to watch from a phone or computer and grant remote control separately. The interface is in Simplified Chinese.
+
+| | Windows desktop | Web |
 | --- | --- | --- |
-| Requirements | Windows 10 or 11 x64, portable ZIP | Desktop Chrome or Edge, no app to install |
-| Connection | USB or Wi-Fi | USB only |
-| Controls | Separate windows, single-app mirroring, floating mini window | Tiled screens, device groups, synchronized controls, key mapping |
-| Highlights | Audio forwarding, phone camera, file manager | Visual scripts, screenshot comparison |
-| Guides in Chinese | [Desktop guide](portable.txt) · [Releases](https://github.com/shuipashui/MirrorDesk/releases) | [Web guide](web/README.md) |
+| Requirements | Windows 10 or 11 x64, portable ZIP | Desktop Chrome or Edge, no installation |
+| Connection | USB or Wi-Fi | USB |
+| Multiple devices | Separate windows with individual quality and sidebar settings | Tiled screens with synchronized taps, swipes and navigation |
+| Highlights | Single-app mirroring, floating mini window, audio forwarding, file manager | Record and replay actions, map keys, compare screenshots |
+| Guides in Chinese | [Desktop guide](portable.txt) | [Web guide](web/README.md) |
 
-**First USB connection** — Enable USB debugging in Android developer options and connect a USB data cable. Approve the prompt on your phone only if you trust the computer.
+## Quick start
 
-## Windows desktop
+For USB connections, enable **USB debugging** in Android developer options and connect a USB data cable. Approve debugging only on computers you trust.
 
-1. Extract the entire [`MirrorDesk-win64.zip`](https://github.com/shuipashui/MirrorDesk/releases/latest/download/MirrorDesk-win64.zip) archive, open the `MirrorDesk` folder and double-click `MirrorDesk.exe`.
-2. Connect your phone over USB and double-click the device to start mirroring.
+### Windows desktop
 
-**Remote sharing** — Choose **远程分享** in the sidebar or the device menu. Create an invitation in your browser, verify the guest’s pairing code and approve viewing. Control requires separate approval.
+Extract the entire [MirrorDesk-win64.zip](https://github.com/shuipashui/MirrorDesk/releases/latest/download/MirrorDesk-win64.zip) archive, run `MirrorDesk.exe` and double-click a device to start mirroring. Right-click a device row or sidebar arrow to take a screenshot, record or select a region.
 
-**Wi-Fi** — On Android 11 or later, connect both devices to the same network. Choose **无线连接 → 扫码配对** and scan the QR code using Wireless debugging on your phone.
+- **Wireless mirroring**　On Android 11 or later, join the same Wi-Fi network as your computer and choose **无线连接 → 扫码配对** to pair by QR code.
+- **Chinese input**　Choose your computer’s or phone’s input method under **设置 → 键盘与鼠标**.
 
-For Chinese input, open **设置 → 键盘与鼠标** to choose candidates on your phone or PC. Restart mirroring to apply the change.
+### Web
 
-## Web
+[Open MirrorDesk](https://shuipashui.github.io/MirrorDesk/) in Chrome or Edge, click **连接手机** and select your USB device. After connecting multiple phones, choose **群控** to select a primary device and the phones that follow it.
 
-1. [Open the web app](https://shuipashui.github.io/MirrorDesk/) in Chrome or Edge. Click **连接手机** (Connect phone), select your USB device and grant access.
-2. Choose **添加设备** (Add device) to tile screens or **群控** (Group control) to synchronize actions. Open **工具** (Tools) for screenshots, automation and file transfers.
-
-If USB is busy, close competing apps or tabs. Choose **切换到网页版** in the desktop app or run **释放 USB.cmd** in the extracted folder. With older builds, run `adb kill-server` in Command Prompt from the folder containing `adb.exe`. This disconnects all ADB devices.
+> To switch from desktop, click **切换到网页版** to release USB. If the desktop app is closed, run `释放 USB.cmd` from the extracted folder. This disconnects all devices from the local ADB server.
 
 <details>
-<summary>Run from source or build a Windows portable ZIP</summary>
+<summary><strong>Run from source and build the Windows portable ZIP</strong></summary>
 
-Install 64-bit Python 3.10 or later with Tk. Extract the [source ZIP](https://github.com/shuipashui/MirrorDesk/archive/refs/heads/main.zip), keep the `tools` folder intact and open PowerShell in the directory containing `app.py`.
+Install 64-bit Python 3.10 or later with Tk. Keep the `tools` directory intact and open PowerShell in the project root.
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
 .\.venv\Scripts\python.exe app.py
 ```
 
-For later launches, double-click `启动 MirrorDesk.bat`. To build the portable ZIP, close the app and run the following commands.
+Close the app, then run the tests and build the archive.
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
 .\.venv\Scripts\python.exe -m unittest
 .\.venv\Scripts\python.exe build_windows.py
 ```
 
-Extract `dist/MirrorDesk-win64.zip` and launch `MirrorDesk\MirrorDesk.exe` to verify the build. Keep the `_internal` folder next to the executable.
+The archive is written to `dist/MirrorDesk-win64.zip`.
 
 </details>
 
-[简体中文](README.md) · [Report an issue](https://github.com/shuipashui/MirrorDesk/issues) · [scrcpy 4.1](https://github.com/Genymobile/scrcpy/releases/tag/v4.1) · [License](tools/scrcpy/scrcpy-win64-v4.1/LICENSE.txt) · [Chinese input modifications](direct_input/README.md) · [Web credits and licenses](web/public/NOTICE.txt)
+---
+
+Built on [scrcpy 4.1](https://github.com/Genymobile/scrcpy/releases/tag/v4.1). The web app builds on [PandaScrcpy](https://github.com/PandaTestGrid/PandaScrcpy). Thanks to [QtScrcpy](https://github.com/barry-ran/QtScrcpy) and [sndcpy](https://github.com/rom1v/sndcpy).
+
+[Report an issue](https://github.com/shuipashui/MirrorDesk/issues) · [Chinese input](direct_input/README.md) · [scrcpy license](tools/scrcpy/scrcpy-win64-v4.1/LICENSE.txt) · [Web credits and licenses](web/public/NOTICE.txt)
