@@ -865,6 +865,15 @@ class Desktop:
                 ("record", "录制设置", lambda: self.open_recording_settings(device))]:
             menu.add_command(label=f"   {text}      ", image=icon(self, symbol, p(20)),
                              compound="left", command=lambda fn=command: run(fn))
+        menu.add_separator()
+        controls = tk.Menu(menu, tearoff=False, font=(FONT, 10))
+        menu.mouse_choice = tk.StringVar(master=menu, value=self.device_mouse(serial))
+        for value, label in [("default", "跟随全局设置"), ("sdk", "系统 API"),
+                             ("uhid", "HID 鼠标（左 Alt 释放）")]:
+            controls.add_radiobutton(label=label, variable=menu.mouse_choice, value=value,
+                                     command=lambda v=value: run(lambda: self.set_device_mouse(serial, v)))
+        menu.add_cascade(label="   此设备的鼠标", menu=controls)
+        menu.add_command(label="   控制诊断", command=lambda: run(self.diagnose_control))
         try:
             menu.tk_popup(tree.winfo_rootx()+x+width//2, tree.winfo_rooty()+y+height-p(4))
         finally:

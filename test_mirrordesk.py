@@ -1729,6 +1729,22 @@ class DesktopTests(unittest.TestCase):
             w.audio_choice.current(original)
             w.config_data.pop("audio_mode", None)
 
+    def test_input_permission_result(self):
+        check = MirrorDesk.input_check_result
+        self.assertIn("系统拒绝", check(0, "SecurityException: requires INJECT_EVENTS permission"))
+        self.assertIn("无法确认", check(1, "offline"))
+        self.assertIn("未拒绝", check(0, ""))
+
+    def test_device_mouse_isolated(self):
+        w = self.ui
+        with patch.dict(w.config_data, {"device_mouse": {}}), patch.object(w.control_mode, "get", return_value="系统 API"):
+            w.set_device_mouse(self.phone.serial, "uhid")
+            self.assertIn("--mouse=uhid", w.build_command(self.phone))
+            self.assertNotIn("--no-mouse-hover", w.build_command(self.phone))
+            self.assertIn("--mouse=sdk", w.build_command(self.wifi))
+            w.set_device_mouse(self.phone.serial, "default")
+            self.assertIn("--mouse=sdk", w.build_command(self.phone))
+
     def test_hid_no_hover_exclusion(self):
         w = self.ui
         original = w.control_mode.get()

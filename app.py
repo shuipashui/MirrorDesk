@@ -1220,6 +1220,23 @@ class MirrorDesk(Desktop, tk.Tk):
         self.status.configure(text="无线连接成功，可以拔掉 USB")
         self.set_network_hint(f"无线已就绪：{serial}（ADB/device）。现在可以拔掉 USB。", "ok")
 
+    def device_mouse(self, serial):
+        modes = self.config_data.get("device_mouse")
+        value = modes.get(serial) if isinstance(modes, dict) else None
+        return value if value in ("sdk", "uhid") else "default"
+
+    def set_device_mouse(self, serial, mode):
+        if not isinstance(self.config_data.get("device_mouse"), dict):
+            self.config_data["device_mouse"] = {}
+        modes = self.config_data["device_mouse"]
+        if mode == "default":
+            modes.pop(serial, None)
+        else:
+            modes[serial] = mode
+        self.save_config()
+        tip = " · 左 Alt 释放鼠标" if mode == "uhid" else ""
+        self.status.configure(text="此设备的鼠标设置将在下次投屏时生效" + tip)
+
     def build_command(self, device, recording=None):
         command = [self.scrcpy, "--serial", device.serial]
         if not recording:
@@ -1227,7 +1244,9 @@ class MirrorDesk(Desktop, tk.Tk):
                 command += ["--crop", self.crops[device.serial]]
             mode = self.keyboard_mode.get()
             keyboard = "uhid" if mode == "phone" else "sdk"
-            mouse = "uhid" if self.control_mode.get().startswith("HID") else "sdk"
+            mouse = self.device_mouse(device.serial)
+            if mouse == "default":
+                mouse = "uhid" if self.control_mode.get().startswith("HID") else "sdk"
             if mode in ("pc", "phone") and self.direct_client().is_file():
                 command[0] = str(self.direct_client())
             if mode == "pc":
@@ -1712,6 +1731,14 @@ class MirrorDesk(Desktop, tk.Tk):
         self.remember_connection(device)
         self.update_device_row(device.serial)
 
+    @staticmethod
+    def input_check_result(code, output):
+        if "INJECT_EVENTS" in output:
+            return "系统拒绝模拟输入。小米设备请开启「USB 调试（安全设置）」并重启手机，或在设备菜单选择 HID 鼠标后重新投屏。"
+        if code or output.strip():
+            return "无法确认输入权限，请查看运行日志"
+        return "系统未拒绝测试按键，请在投屏窗口验证点击"
+
     def diagnose_control(self):
         device = self.selected_device()
         if not device:
@@ -1724,12 +1751,16 @@ class MirrorDesk(Desktop, tk.Tk):
                 ("Android SDK", [self.adb, "-s", device.serial, "shell", "getprop", "ro.build.version.sdk"]),
                 ("厂商", [self.adb, "-s", device.serial, "shell", "getprop", "ro.product.manufacturer"]),
                 ("USB 调试", [self.adb, "-s", device.serial, "shell", "settings", "get", "global", "adb_enabled"]),
-                ("安全调试", [self.adb, "-s", device.serial, "shell", "settings", "get", "global", "development_settings_enabled"]),
+                ("开发者选项", [self.adb, "-s", device.serial, "shell", "settings", "get", "global", "development_settings_enabled"]),
             ]
             for name, command in checks:
                 code, output = runner.run(command)
                 self.log(f"{name}: {output or ('命令失败，返回码=' + str(code))}")
-            self.after(0, lambda: self.set_action_busy("diagnostic", False, "控制诊断完成，请查看运行日志"))
+            # KEYCODE_UNKNOWN exercises Android's injection permission without a navigation action.
+            code, output = runner.run([self.adb, "-s", device.serial, "shell", "input", "keyevent", "0"])
+            result = f"{device.model or device.serial} · {self.input_check_result(code, output)}"
+            self.log(result)
+            self.after(0, lambda: self.set_action_busy("diagnostic", False, result))
         threading.Thread(target=work, daemon=True).start()
 
     def watch_crop_edge(self, process):
