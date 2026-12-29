@@ -66,10 +66,8 @@ const onPairDevice = (device) => {
   deviceMeta.value = device;
 };
 
-const handleConnectionStatus = async (status) => {
-  if (status) {
-    await ensureContainerSize();
-  }
+const handleConnectionStatus = (status) => {
+  if (status) updateContainerSize();
   connected.value = status;
   requestAnimationFrame(updateContainerSize);
   if (!status) {
@@ -231,7 +229,7 @@ const handleAddDevice = () => {
         />
       </div>
       <Studio ref="studio" :connected="connected" />
-      <v-spacer />
+
       <v-btn
         v-if="canShowRightPanel"
         variant="text" size="small"
@@ -279,7 +277,7 @@ const handleAddDevice = () => {
                   height: `${containerDimensions.height}px`
                 }"
               >
-                <VideoContainer />
+                <VideoContainer @failure="pairedDevicesRef?.streamFailure($event)" />
               </div>
               <div class="navigation-wrapper">
                 <NavigationBar />
@@ -357,6 +355,7 @@ const handleAddDevice = () => {
 .bar-devices {
   flex: 1 1 auto;
   min-width: 0;
+  display:flex;
 }
 
 .cta-btn {

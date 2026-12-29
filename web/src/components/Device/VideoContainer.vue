@@ -11,7 +11,7 @@ import client from '../Scrcpy/adb-client';
 import state from '../Scrcpy/scrcpy-state';
 
 import { recordTouch } from '../../studio'
-const failure=ref(false);
+const emit = defineEmits(['failure']);
 const videoContainer = ref<HTMLDivElement | null>(null);
 const videoWrapper = ref<HTMLDivElement | null>(null);
 const isVideoContainerFocused = ref(false);
@@ -232,6 +232,7 @@ const handleFocus = () => {
 };
 
 const handleBlur = () => {
+    void state.keyboard?.reset();
     if (activePointers.size > 0) return;
     isVideoContainerFocused.value = false;
 };
@@ -272,7 +273,7 @@ const syncPictureLayout = () => {
     }
 };
 
-let renderingCheckInterval: ReturnType<typeof setInterval> | undefined;
+let renderingCheckInterval: number | undefined;
 
 const handleMouseEnter = () => {
     if (videoContainer.value) {
@@ -295,22 +296,25 @@ onMounted(() => {
         videoContainer.value.addEventListener('mouseleave', handleMouseLeave);
     }
     if (client.device && videoContainer.value) {
-        state.setRendererContainer(videoContainer.value);
+        const device = client.device;
+        const fail = (error: unknown) => {
+            if (videoContainer.value && client.device === device) emit('failure', String(error));
+        };
         void (async () => {
-            // An independent scrcpy instance ID avoids killing unrelated sessions.
-            await new Promise<void>((r) => setTimeout(r, 200));
-            const scrcpy = await state.start(client.device as any);
-            if (!videoContainer.value) return;
+            state.setRendererContainer(videoContainer.value!);
+            const scrcpy = await state.start(device as any);
+            if (!videoContainer.value || client.device !== device) return;
             if (!scrcpy) {
-                failure.value=true;
+                fail('scrcpy 未能启动');
                 return;
             }
+            scrcpy.exited.then(() => fail('scrcpy 进程已退出'), fail);
             isCanvasReady.value = true;
             renderingCheckInterval = window.setInterval(() => {
                 syncPictureLayout();
                 checkRendering();
             }, 100);
-        })();
+        })().catch(fail);
     }
 
     window.addEventListener('keydown', handleKeyEvent);
@@ -318,6 +322,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+    state.dispose();
     if (videoContainer.value) {
         videoContainer.value.removeEventListener('wheel', handleWheel);
         videoContainer.value.removeEventListener('focus', handleFocus);
@@ -341,7 +346,7 @@ provide('setVideoContainerFocus', (focused: boolean) => {
 
 <template>
     <div ref="videoWrapper" class="video-wrapper">
-        <div v-if="failure" role="alert">无法启动投屏。请在顶部设备菜单断开后重新连接。</div>
+
         <div
             ref="videoContainer"
             class="video-container"

@@ -1,7 +1,10 @@
-import { AdbScrcpyClient } from '@yume-chan/adb-scrcpy';
+// Modified by MirrorDesk: current key metadata and reliable modifier release.
+import type { AdbScrcpyClient, AdbScrcpyOptions3_3_3 } from '@yume-chan/adb-scrcpy';
 // import { AoaHidDevice, HidKeyCode, HidKeyboard } from '@yume-chan/aoa';
 import { type Disposable } from '@yume-chan/event';
 import { AndroidKeyCode, AndroidKeyEventAction, AndroidKeyEventMeta } from '@yume-chan/scrcpy';
+
+type Client = AdbScrcpyClient<AdbScrcpyOptions3_3_3<boolean>>;
 
 export interface KeyboardInjector extends Disposable {
     down(key: string): Promise<void>;
@@ -12,7 +15,7 @@ export interface KeyboardInjector extends Disposable {
 }
 
 export class ScrcpyKeyboardInjector implements KeyboardInjector {
-    private readonly client: AdbScrcpyClient;
+    private readonly client: Client;
 
     private _controlLeft = false;
     private _controlRight = false;
@@ -26,9 +29,9 @@ export class ScrcpyKeyboardInjector implements KeyboardInjector {
     private _capsLock = false;
     private _numLock = true;
 
-    private _keys: Set<AndroidKeyCode> = new Set();
+    private _keys = new Set<string>();
 
-    public constructor(client: AdbScrcpyClient) {
+    public constructor(client: Client) {
         this.client = client;
     }
 
@@ -74,36 +77,36 @@ export class ScrcpyKeyboardInjector implements KeyboardInjector {
     private getMetaState(): AndroidKeyEventMeta {
         let metaState = 0;
         if (this._altLeft) {
-            metaState |= AndroidKeyEventMeta.AltOn | AndroidKeyEventMeta.AltLeftOn;
+            metaState |= AndroidKeyEventMeta.Alt | AndroidKeyEventMeta.AltLeft;
         }
         if (this._altRight) {
-            metaState |= AndroidKeyEventMeta.AltOn | AndroidKeyEventMeta.AltRightOn;
+            metaState |= AndroidKeyEventMeta.Alt | AndroidKeyEventMeta.AltRight;
         }
         if (this._shiftLeft) {
-            metaState |= AndroidKeyEventMeta.ShiftOn | AndroidKeyEventMeta.ShiftLeftOn;
+            metaState |= AndroidKeyEventMeta.Shift | AndroidKeyEventMeta.ShiftLeft;
         }
         if (this._shiftRight) {
-            metaState |= AndroidKeyEventMeta.ShiftOn | AndroidKeyEventMeta.ShiftRightOn;
+            metaState |= AndroidKeyEventMeta.Shift | AndroidKeyEventMeta.ShiftRight;
         }
         if (this._controlLeft) {
-            metaState |= AndroidKeyEventMeta.CtrlOn | AndroidKeyEventMeta.CtrlLeftOn;
+            metaState |= AndroidKeyEventMeta.Ctrl | AndroidKeyEventMeta.CtrlLeft;
         }
         if (this._controlRight) {
-            metaState |= AndroidKeyEventMeta.CtrlOn | AndroidKeyEventMeta.CtrlRightOn;
+            metaState |= AndroidKeyEventMeta.Ctrl | AndroidKeyEventMeta.CtrlRight;
         }
         if (this._metaLeft) {
-            metaState |= AndroidKeyEventMeta.MetaOn | AndroidKeyEventMeta.MetaLeftOn;
+            metaState |= AndroidKeyEventMeta.Meta | AndroidKeyEventMeta.MetaLeft;
         }
         if (this._metaRight) {
-            metaState |= AndroidKeyEventMeta.MetaOn | AndroidKeyEventMeta.MetaRightOn;
+            metaState |= AndroidKeyEventMeta.Meta | AndroidKeyEventMeta.MetaRight;
         }
         if (this._capsLock) {
-            metaState |= AndroidKeyEventMeta.CapsLockOn;
+            metaState |= AndroidKeyEventMeta.CapsLock;
         }
         if (this._numLock) {
-            metaState |= AndroidKeyEventMeta.NumLockOn;
+            metaState |= AndroidKeyEventMeta.NumLock;
         }
-        return metaState;
+        return metaState as AndroidKeyEventMeta;
     }
 
     public async down(key: string): Promise<void> {
@@ -113,7 +116,7 @@ export class ScrcpyKeyboardInjector implements KeyboardInjector {
         }
 
         this.setModifier(keyCode, true);
-        this._keys.add(keyCode);
+        this._keys.add(key);
         await this.client.controller?.injectKeyCode({
             action: AndroidKeyEventAction.Down,
             keyCode,
@@ -129,7 +132,7 @@ export class ScrcpyKeyboardInjector implements KeyboardInjector {
         }
 
         this.setModifier(keyCode, false);
-        this._keys.delete(keyCode);
+        this._keys.delete(key);
         await this.client.controller?.injectKeyCode({
             action: AndroidKeyEventAction.Up,
             keyCode,
@@ -147,10 +150,7 @@ export class ScrcpyKeyboardInjector implements KeyboardInjector {
         this._altRight = false;
         this._metaLeft = false;
         this._metaRight = false;
-        for (const key of this._keys) {
-            this.up(AndroidKeyCode[key]);
-        }
-        this._keys.clear();
+        await Promise.allSettled([...this._keys].map(key => this.up(key)));
     }
 
     public dispose(): void {

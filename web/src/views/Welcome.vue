@@ -67,8 +67,7 @@ defineEmits(["connect", "studio"]);
         </div>
         <details>
           <summary>找不到手机？</summary>
-          解锁手机，换用支持数据传输的线缆。退出正在占用 ADB
-          的桌面投屏或开发工具，再重新插拔设备。
+          解锁手机，换用支持数据传输的线缆。如果电脑端仍在使用 ADB，请先退出桌面投屏或开发工具。点击上方「选择设备」可刷新列表或重试。
         </details>
       </article>
     </div>

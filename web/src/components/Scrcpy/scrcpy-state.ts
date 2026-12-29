@@ -233,7 +233,7 @@ export class ScrcpyState {
 
             await AdbScrcpyClient.pushServer(this.device as any, stream);
         } catch (error) {
-            console.error('推送服务器失败:', error);
+            throw error;
         }
     }
 
@@ -265,6 +265,7 @@ export class ScrcpyState {
                 if (Object.hasOwn(presets,key)) [this.maxSize,this.maxFps,this.videoBitRate]=presets[key];
             } catch {}
             await this.pushServer();
+            if (this.device !== device) return;
             const videoCodecOptions = new ScrcpyCodecOptions();
             const options = new AdbScrcpyOptions3_3_3({
                 maxSize: this.maxSize,
@@ -281,15 +282,17 @@ export class ScrcpyState {
                 videoCodecOptions,
             });
 
-            this.scrcpy = await AdbScrcpyClient.start(
+            const session = await AdbScrcpyClient.start(
                 this.device as any,
                 DefaultServerPath,
                 options
             );
 
-            if (!this.scrcpy) {
-                throw new Error('启动 scrcpy 客户端失败');
+            if (this.device !== device) {
+                await session.close();
+                return;
             }
+            this.scrcpy = session;
 
             this.scrcpy.output.pipeTo(
                 new WritableStream<string>({
@@ -297,10 +300,11 @@ export class ScrcpyState {
                         console.log(`[服务器] ${chunk}`);
                     },
                 })
-            );
+            ).catch(() => {});
 
             if (this.scrcpy.videoStream) {
                 const videoStream = await this.scrcpy.videoStream;
+                if (this.device !== device) return;
                 if (!videoStream) {
                     throw new Error('获取视频流失败');
                 }
@@ -318,6 +322,7 @@ export class ScrcpyState {
                         .pipeThrough(
                             new InspectStream((packet: ScrcpyMediaStreamPacket) => {
                                 // 将数据包传递给录制器
+                                if (this.device !== device) return;
                                 this.receivedBytes += packet.data.byteLength;
                                 recorder.addVideoPacket(packet);
                                 try {
@@ -369,16 +374,14 @@ export class ScrcpyState {
             }
 
             this.keyboard = new ScrcpyKeyboardInjector(this.scrcpy);
-            const active=this.scrcpy;
-            active.exited.finally(() => { if(this.scrcpy===active) this.dispose() });
+            this.connecting = false;
 
             this.running = true;
             return this.scrcpy;
         } catch (e) {
-            console.error(e);
-            this.connecting = false;
+            if (this.device !== device) return;
             this.dispose();
-            return;
+            throw e;
         }
     }
 
@@ -391,6 +394,7 @@ export class ScrcpyState {
 
     // 清理方法
     dispose(): void {
+        this.connecting = false;
         // 否则一些数据包可能仍会到达解码器
         this.decoder?.dispose();
         this.decoder = undefined;

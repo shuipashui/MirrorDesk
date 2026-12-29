@@ -1,518 +1,556 @@
-<!-- Modified by MirrorDesk for local USB workbench -->
+<!-- Modified by MirrorDesk: keep the USB picker and the connection lifecycle together. -->
 <script setup lang="ts">
-import { ref, onMounted, shallowRef, watch, computed, onUnmounted } from 'vue';
-import client from '../Scrcpy/adb-client';
-import { AdbDaemonWebUsbDeviceWatcher, AdbDaemonWebUsbDevice } from '@yume-chan/adb-daemon-webusb';
-import DeviceGuide from './DeviceGuide.vue';
+import { ref, shallowRef, computed, onMounted, onUnmounted } from "vue";
+import type { AdbDaemonWebUsbDevice as Phone } from "@yume-chan/adb-daemon-webusb";
+import client from "../Scrcpy/adb-client";
+import { diagnose, retryTarget, type Stage } from "../Scrcpy/connection";
+import recorder from "../Scrcpy/recorder";
+import DeviceGuide from "./DeviceGuide.vue";
 
-const emit = defineEmits(['pair-device', 'remove-device', 'update-connection-status']);
+const emit = defineEmits(["pair-device", "update-connection-status"]);
+const open = ref(false),
+  refreshing = ref(false),
+  copied = ref(false);
+const phones = shallowRef<Phone[]>([]);
+const active = shallowRef<Phone>(),
+  target = shallowRef<Phone>();
+const issue = ref<ReturnType<typeof diagnose>>();
+const phase = ref<"idle" | "choose" | "usb" | "auth" | "closing">("idle");
+const busy = computed(() => phase.value !== "idle");
+const supported = client.isSupportedWebUsb && !!window.VideoDecoder;
+let generation = 0,
+  pending: AbortController | undefined,
+  disposed = false;
+const name = (d: Phone) => d.name || "Android 手机";
+const same = (a?: Phone, b?: Phone) => !!a && a.raw === b?.raw;
+const retryDevice = computed(
+  () => target.value && retryTarget(target.value, phones.value),
+);
+const label = computed(() =>
+  phase.value === "auth"
+    ? "等待授权"
+    : phase.value === "usb"
+      ? "正在连接"
+      : active.value
+        ? name(active.value)
+        : "选择设备",
+);
 
-const showDevices = ref(false);
-const selected = shallowRef<AdbDaemonWebUsbDevice | undefined>(undefined);
-const usbDeviceList = shallowRef<AdbDaemonWebUsbDevice[]>([]);
-const watcher = shallowRef<AdbDaemonWebUsbDeviceWatcher | null>(null);
-const errorMessage = ref('');
-const errorDetails = ref('');
-const isLoading = ref(false);
-const deviceInfo = ref<{ model: string; androidVersion: string } | null>(null);
-const connectionStatus = ref<'connected' | 'disconnected' | 'connecting'>('disconnected');
-const autoReconnectAttempts = ref(0);
-const maxAutoReconnectAttempts = 3;
-const disconnectionMessage = ref('');
-
-const deviceList = computed(() => {
-    return [...usbDeviceList.value];
-});
-
-const deviceOptions = computed(() => {
-    return deviceList.value;
-});
-
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-/** USB/ADB 传输层疑似被占用（本页或其它客户端未释放）时可先 disconnect 再重连 */
-const isTransportOccupiedError = (e: unknown): boolean => {
-    const err = e as { name?: string; message?: string };
-    const name = (err?.name ?? '').toLowerCase();
-    const msg = (err?.message ?? String(e)).toLowerCase();
-    if (name === 'networkerror' || name === 'securityerror') return true;
-    if (msg.includes('failed to connect')) return true;
-    if (msg.includes('claim')) return true;
-    if (msg.includes('busy')) return true;
-    if (msg.includes('access denied')) return true;
-    if (msg.includes('could not open')) return true;
-    return false;
-};
-
-const connectWithOccupancyRecovery = async (device: AdbDaemonWebUsbDevice) => {
+function report(err: unknown, stage: Stage) {
+  if (disposed) return;
+  issue.value = diagnose(err, stage);
+  copied.value = false;
+  open.value = true;
+}
+async function refresh() {
+  const id = ++generation;
+  refreshing.value = true;
+  try {
+    const list = await client.getUsbDeviceList();
+    if (id !== generation || disposed) return;
+    phones.value = list;
+    if (issue.value?.kind === "list") issue.value = undefined;
+  } catch (e) {
+    if (id === generation) report(e, "list");
+  } finally {
+    if (id === generation) refreshing.value = false;
+  }
+}
+async function disconnect(reason?: unknown) {
+  if (!active.value || busy.value) return;
+  phase.value = "closing";
+  const old = active.value;
+  active.value = undefined;
+  if (recorder.recording) {
     try {
-        await client.connect(device);
-    } catch (first: unknown) {
-        if (!isTransportOccupiedError(first)) {
-            throw first;
-        }
-        await client.disconnect();
-        await sleep(450);
-        await client.connect(device);
+      recorder.stopRecording();
+    } catch (e) {
+      console.warn("录制未能保存", e);
     }
-};
-
-const selectDevice = async (device: any) => {
-    if (selected.value?.serial === device?.serial && connectionStatus.value === 'connected') {
-        return;
-    }
-
-    connectionStatus.value = 'connecting';
-    isLoading.value = true;
-    errorMessage.value = '';
-    errorDetails.value = '';
-    deviceInfo.value = null;
-    emit('update-connection-status', false);
-    try {
-        await connectWithOccupancyRecovery(device);
-        selected.value = device;
-        connectionStatus.value = 'connected';
-        showDevices.value = false;
-        emit('pair-device', device);
-        emit('update-connection-status', true);
-        deviceInfo.value = {
-            model: device.name || 'Unknown',
-            androidVersion: 'Unknown',
-        };
-        autoReconnectAttempts.value = 0;
-    } catch (error: any) {
-        handleConnectionError(error);
-    } finally {
-        isLoading.value = false;
-    }
-};
-
-const handleConnectionError = (error: any) => {
-    if (error.message.includes('Unknown command: 48545541')) {
-        errorMessage.value = '设备连接失败：未知命令';
-        errorDetails.value = '请确保设备支持 ADB 调试，并且已在开发者选项中启用 USB 调试。';
-    } else if (
-        error.name === 'DOMException' &&
-        error.message.includes('The transfer was cancelled')
-    ) {
-        errorMessage.value = '设备连接失败：USB 传输被取消';
-        errorDetails.value = '请重新插拔设备并重试。如果问题持续，请尝试重启设备。';
-    } else if (error.message.includes('No authenticator can handle the request')) {
-        errorMessage.value = '设备认证失败：无法处理认证请求';
-        errorDetails.value =
-            '请检查设备上的 ADB 授权设置。在设备上点击"允许 USB 调试"对话框，然后重试连接。';
+  }
+  emit("update-connection-status", false);
+  try {
+    await client.disconnect();
+  } finally {
+    phase.value = "idle";
+    if (reason) {
+      target.value = old;
+      report(reason, "stream");
     } else {
-        errorMessage.value = `设备连接失败`;
-        errorDetails.value +=
-            '这通常是已经运行了其他 ADB 客户端导致的。通过运行 `adb kill-server` 命令来终止其他 ADB 进程，然后再重新连接当前设备。';
+      target.value = undefined;
+      issue.value = undefined;
     }
-    emit('update-connection-status', false);
-    connectionStatus.value = 'disconnected';
-};
+    void refresh();
+  }
+}
 
-const retryConnection = async () => {
-    if (selected.value) {
-        await selectDevice(selected.value);
+async function connect(phone: Phone) {
+  if (busy.value || !supported || disposed) return;
+  if (active.value) {
+    if (same(active.value, phone)) {
+      open.value = false;
+      return;
     }
-};
-
-const autoReconnect = async () => {
-    if (autoReconnectAttempts.value < maxAutoReconnectAttempts) {
-        await retryConnection();
-        autoReconnectAttempts.value++;
-    } else {
-        errorMessage.value = '自动重连失败';
-        errorDetails.value = '请手动重试连接或检查设备状态。';
+    if (
+      !window.confirm(
+        "切换到 " +
+          name(phone) +
+          " 将断开当前投屏，并清空临时截图和手势。继续吗？",
+      )
+    )
+      return;
+    await disconnect();
+  }
+  issue.value = undefined;
+  target.value = phone;
+  phase.value = "usb";
+  open.value = true;
+  const controller = new AbortController();
+  pending = controller;
+  let stage: Stage = "usb";
+  const timer = setTimeout(
+    () =>
+      controller.abort(new DOMException("USB / ADB timeout", "TimeoutError")),
+    45000,
+  );
+  try {
+    const adb = await client.connect(phone, controller.signal, () => {
+      phase.value = "auth";
+      stage = "auth";
+    });
+    if (disposed) {
+      await client.disconnect();
+      return;
     }
-};
+    active.value = phone;
+    open.value = false;
+    emit("pair-device", phone);
+    emit("update-connection-status", true);
+    const lost = () => {
+      if (client.device === adb && !disposed)
+        void disconnect(Error("ADB disconnected"));
+    };
+    adb.disconnected.then(lost, lost);
+  } catch (error) {
+    if ((error as Error)?.name !== "AbortError") report(error, stage);
+  } finally {
+    clearTimeout(timer);
+    pending = undefined;
+    phase.value = "idle";
+  }
+}
 
-const toggleDevices = () => {
-    showDevices.value = !showDevices.value;
-};
-
-const removeDevice = async (serial: string) => {
-    isLoading.value = true;
-    if (selected.value?.serial === serial) {
-        selected.value = undefined;
-        await client.disconnect();
-        deviceInfo.value = null;
-        emit('update-connection-status', false);
-        connectionStatus.value = 'disconnected';
-    }
-    usbDeviceList.value = usbDeviceList.value.filter((device) => device.serial !== serial);
-    emit('remove-device', serial);
-    isLoading.value = false;
-};
-
-const updateUsbDeviceList = async () => {
-    isLoading.value = true;
-    try {
-        usbDeviceList.value = await client.getUsbDeviceList();
-    } catch (error: any) {
-        errorMessage.value = '获取设备列表失败';
-        errorDetails.value = `${error.message}。请检查设备连接并重试。`;
-    } finally {
-        isLoading.value = false;
-    }
-    return usbDeviceList.value;
-};
-
-onMounted(async () => {
-    const supported = client.isSupportedWebUsb;
-    if (!supported) {
-        errorMessage.value = '浏览器不支持 WebUSB';
-        errorDetails.value = '请使用支持 WebUSB 的现代浏览器，如 Chrome 或 Edge 的最新版本。';
-        return;
-    }
-
-    await updateUsbDeviceList();
-    watcher.value = new AdbDaemonWebUsbDeviceWatcher(async () => {
-        await updateUsbDeviceList();
-    }, navigator.usb);
+async function handleAddDevice() {
+  if (busy.value) {
+    open.value = true;
+    return;
+  }
+  if (!supported) {
+    open.value = true;
+    return;
+  }
+  phase.value = "choose";
+  let phone: Phone | undefined;
+  try {
+    phone = await client.addUsbDevice();
+  } catch (error) {
+    report(error, "choose");
+  } finally {
+    phase.value = "idle";
+  }
+  if (phone) {
+    if (!phones.value.some((d) => same(d, phone)))
+      phones.value = [...phones.value, phone];
+    void refresh();
+    await connect(phone);
+  }
+}
+function unplug(event: USBConnectionEvent) {
+  if (event.device === target.value?.raw && pending) {
+    pending.abort(new DOMException("Device disconnected", "NotFoundError"));
+  }
+  if (event.device === active.value?.raw)
+    void disconnect(Error("USB disconnected"));
+  void refresh();
+}
+function openMenu() {
+  open.value = true;
+}
+function streamFailure(reason: string) {
+  void disconnect(Error(reason));
+}
+async function copyCommand() {
+  try {
+    await navigator.clipboard.writeText("adb kill-server");
+    copied.value = true;
+  } catch {
+    issue.value && (issue.value.detail = "复制失败，请手动选择命令文本。");
+  }
+}
+onMounted(() => {
+  if (!supported) return;
+  navigator.usb.addEventListener("connect", refresh);
+  navigator.usb.addEventListener("disconnect", unplug);
+  void refresh();
 });
-
 onUnmounted(() => {
-    if (watcher.value) {
-        watcher.value.dispose();
-    }
+  disposed = true;
+  navigator.usb?.removeEventListener("connect", refresh);
+  navigator.usb?.removeEventListener("disconnect", unplug);
+  pending?.abort();
+  if (active.value) void client.disconnect();
 });
-
-watch(deviceList, async (newList) => {
-    if (selected.value) {
-        const current = newList.find((device) => device.serial === selected.value?.serial);
-        if (!current) {
-            await client.disconnect();
-            const disconnectedDeviceName = selected.value.name || selected.value.serial;
-            selected.value = undefined;
-            deviceInfo.value = null;
-            errorMessage.value = '设备已断开连接';
-            errorDetails.value = '选中的设备已从列表中移除。请检查设备连接状态。';
-            disconnectionMessage.value = `设备 ${disconnectedDeviceName} 已断开连接。请检查设备连接状态。`;
-            emit('update-connection-status', false);
-            connectionStatus.value = 'disconnected';
-            // MirrorDesk never switches to another device on unplug.
-        } else {
-            disconnectionMessage.value = '';
-        }
-    }
-});
-
-const handleAddDevice = async () => {
-    errorMessage.value = '';
-    errorDetails.value = '';
-    try {
-        const newDevice = await client.addUsbDevice();
-        if (!newDevice) {
-            return;
-        }
-        await updateUsbDeviceList();
-        const toConnect =
-            usbDeviceList.value.find((d) => d.serial === newDevice.serial) ?? newDevice;
-        await selectDevice(toConnect);
-    } catch (error: any) {
-        if (!errorMessage.value) {
-            errorMessage.value = '添加设备失败';
-            errorDetails.value = `${error.message}。请确保设备已正确连接并启用了 USB 调试。`;
-        }
-    }
-};
-
-watch(errorMessage, value => { if (value) showDevices.value = true })
-const openMenu = () => {
-    showDevices.value = true;
-};
-
-defineExpose({ handleAddDevice, openMenu });
+defineExpose({ handleAddDevice, openMenu, streamFailure });
 </script>
-
 <template>
-    <div class="paired-devices">
-        <v-menu
-            v-model="showDevices"
-            transition="slide-y-transition"
-            :close-on-content-click="false"
-            min-width="300"
-            max-width="420"
-            location="bottom"
+  <v-menu
+    v-model="open"
+    :close-on-content-click="false"
+    location="bottom start"
+    :offset="8"
+    :width="400"
+    :content-props="{ class: 'md-usb-menu' }"
+    max-width="calc(100vw - 24px)"
+    transition="slide-y-transition"
+  >
+    <template #activator="{ props }">
+      <button v-bind="props" class="trigger">
+        <v-icon size="17">mdi-cellphone-link</v-icon>
+        <span>{{ label }}</span>
+        <i class="dot" :class="{ live: active, waiting: busy || issue }"></i>
+        <v-icon size="16">mdi-chevron-down</v-icon>
+      </button>
+    </template>
+    <div class="picker" @keydown.esc="open = false">
+      <header>
+        <strong>USB 设备</strong>
+        <button
+          class="icon"
+          :disabled="!supported || refreshing || busy"
+          aria-label="刷新设备"
+          title="刷新设备"
+          @click="refresh"
         >
-            <template #activator="{ props }">
-                <button class="device-trigger" v-bind="props">
-                    <v-icon size="16" class="trigger-icon">mdi-cellphone-link</v-icon>
-                    <span class="trigger-label">
-                        {{ selected ? (selected.name || selected.serial) : '选择设备' }}
-                    </span>
-                    <span
-                        class="trigger-dot"
-                        :class="connectionStatus === 'connected' ? 'trigger-dot--on' : 'trigger-dot--off'"
-                    />
-                    <v-icon size="14" class="trigger-chevron">mdi-chevron-down</v-icon>
-                </button>
-            </template>
-            <div class="device-dropdown">
-                <div class="dd-header">
-                    <span class="dd-title">设备</span>
-                    <div class="dd-actions">
-                        <button class="dd-icon-btn" title="配对设备" @click="handleAddDevice">
-                            <v-icon size="18">mdi-plus</v-icon>
-                        </button>
-                        <DeviceGuide />
-                    </div>
-                </div>
-
-                <div v-if="errorMessage" class="dd-section">
-                    <v-alert type="error" variant="tonal" density="compact" class="text-body-2">
-                        <strong>{{ errorMessage }}</strong>
-                        <div class="text-caption mt-1">{{ errorDetails }}</div>
-                        <div class="mt-2 d-flex ga-2">
-                            <v-btn v-if="selected" size="x-small" variant="text" @click="retryConnection">重试</v-btn>
-                        </div>
-                    </v-alert>
-                </div>
-
-                <div v-if="disconnectionMessage" class="dd-section">
-                    <v-alert type="warning" variant="tonal" density="compact" class="text-body-2">
-                        {{ disconnectionMessage }}
-                    </v-alert>
-                </div>
-
-                <div v-if="!deviceList.length" class="dd-section dd-empty">
-                    <p class="text-body-2 text-medium-emphasis mb-3">暂无已配对设备</p>
-                    <v-btn variant="outlined" size="small" block @click="handleAddDevice">
-                        <v-icon start size="16">mdi-cellphone-link</v-icon>
-                        添加 USB 设备
-                    </v-btn>
-                </div>
-
-                <div v-else class="dd-list">
-                    <button
-                        v-for="device in deviceOptions"
-                        :key="device.serial"
-                        class="dd-item"
-                        @click="selectDevice(device)"
-                    >
-                        <div class="dd-item-icon">
-                            <v-icon size="20" color="secondary">mdi-cellphone</v-icon>
-                        </div>
-                        <div class="dd-item-info">
-                            <span class="dd-item-name">{{ device.name || device.serial }}</span>
-                            <span class="dd-item-serial">{{ device.serial }}</span>
-                        </div>
-                        <v-icon
-                            v-if="selected?.serial === device.serial"
-                            size="16"
-                            color="success"
-                            class="mr-1"
-                        >
-                            mdi-check-circle
-                        </v-icon>
-                        <button
-                            class="dd-icon-btn"
-                            title="移除设备"
-                            @click.stop="removeDevice(device.serial)"
-                        >
-                            <v-icon size="16">mdi-close</v-icon>
-                        </button>
-                    </button>
-                </div>
-
-                <div class="dd-footer">
-                    <button class="dd-close-btn" @click="toggleDevices">关闭</button>
-                </div>
-            </div>
-        </v-menu>
+          <v-icon size="18" :class="{ 'mdi-spin': refreshing }"
+            >mdi-refresh</v-icon
+          >
+        </button>
+        <DeviceGuide />
+        <button
+          class="icon"
+          title="关闭"
+          aria-label="关闭设备菜单"
+          @click="open = false"
+        >
+          <v-icon size="18">mdi-close</v-icon>
+        </button>
+      </header>
+      <div v-if="!supported" class="hint">
+        请用桌面版 Chrome 或 Edge 打开 HTTPS 页面，并允许 USB 访问。
+      </div>
+      <div
+        v-else-if="phase === 'usb' || phase === 'auth'"
+        class="hint"
+        role="status"
+      >
+        <b>{{
+          phase === "auth" ? "请在手机上允许 USB 调试" : "正在打开 USB 接口"
+        }}</b>
+        <p>
+          {{ target && name(target) }} ·
+          {{
+            phase === "auth" ? "解锁手机并确认授权弹窗。" : "请保持数据线连接。"
+          }}
+        </p>
+        <button class="link" @click="pending?.abort()">取消连接</button>
+      </div>
+      <div v-else-if="issue" class="hint warning" role="alert">
+        <b
+          ><v-icon size="18">mdi-alert-circle-outline</v-icon>
+          {{ issue.title }}</b
+        >
+        <p v-if="target && !active && issue.kind !== 'list'" class="target">
+          {{ name(target) }} · {{ target.serial }}
+        </p>
+        <p>{{ issue.help }}</p>
+        <details v-if="issue.kind === 'busy'">
+          <summary>已退出桌面版，仍无法连接？</summary>
+          <p>
+            后台 ADB 可能仍占用
+            USB。先保存工作并关闭自动连接工具。如果电脑已安装
+            ADB，可在终端手动执行以下命令。
+          </p>
+          <strong>这会断开所有手机的 ADB 调试和投屏。</strong>
+          <div class="command">
+            <code>adb kill-server</code
+            ><button @click="copyCommand">
+              {{ copied ? "已复制" : "复制命令" }}
+            </button>
+          </div>
+          <p>
+            若仍失败，请重新插拔数据线，确认 Windows 已安装手机的 ADB 驱动。
+          </p>
+        </details>
+        <details v-if="issue.detail">
+          <summary>技术详情</summary>
+          <p>{{ issue.detail }}</p>
+        </details>
+        <button v-if="issue.kind === 'list'" class="primary" @click="refresh">
+          重新读取
+        </button>
+        <button
+          v-else-if="retryDevice && !active"
+          class="primary"
+          :disabled="busy"
+          @click="connect(retryDevice)"
+        >
+          重试连接
+        </button>
+        <button
+          v-else-if="!active"
+          class="primary"
+          :disabled="busy"
+          @click="handleAddDevice"
+        >
+          重新选择手机
+        </button>
+      </div>
+      <div class="list">
+        <div
+          v-for="(phone, index) in phones"
+          :key="phone.serial + ':' + index"
+          class="phone"
+          :class="{ current: same(active, phone) }"
+        >
+          <button class="phone-main" :disabled="busy" @click="connect(phone)">
+            <span class="glyph"><v-icon size="21">mdi-cellphone</v-icon></span>
+            <span class="info"
+              ><strong>{{ name(phone) }}</strong
+              ><small>{{ phone.serial }}</small></span
+            >
+            <span v-if="!same(active, phone)" class="status">{{
+              same(target, phone) && busy ? "连接中" : active ? "切换" : "连接"
+            }}</span>
+          </button>
+          <button
+            v-if="same(active, phone)"
+            class="link"
+            :disabled="busy"
+            @click="disconnect()"
+          >
+            断开
+          </button>
+        </div>
+        <p v-if="supported && !phones.length && !issue && !busy" class="empty">
+          {{
+            refreshing
+              ? "正在查找手机…"
+              : "暂无已授权的手机。开启 USB 调试并接入数据线。"
+          }}
+        </p>
+      </div>
+      <footer v-if="supported">
+        <button class="add" :disabled="busy" @click="handleAddDevice">
+          <v-icon size="17">mdi-plus</v-icon> 添加 USB 设备
+        </button>
+      </footer>
     </div>
+  </v-menu>
 </template>
-
 <style scoped>
-.paired-devices {
-    display: inline-block;
+.trigger,
+.picker button,
+header,
+.phone,
+.command,
+.glyph {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
-
-.device-trigger {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 4px 10px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: rgb(var(--v-theme-surface));
-    cursor: pointer;
-    font-size: 13px;
-    font-weight: 500;
-    color: rgba(24, 24, 27, 0.8);
-    transition: border-color 0.15s, background 0.15s;
-    outline: none;
-    white-space: nowrap;
-    max-width: 280px;
+.trigger,
+.picker {
+  color: #193b37;
+  font-size: 13px;
+  background: white;
+  border: 1px solid #dce7e4;
 }
-
-.device-trigger:hover {
-    border-color: var(--border-hover);
-    background: rgba(24, 24, 27, 0.02);
+.trigger {
+  max-width: min(100%, 264px);
+  padding: 6px 10px;
+  border-radius: 10px;
+  font-weight: 550;
 }
-
-.trigger-icon {
-    flex-shrink: 0;
-    opacity: 0.5;
+.trigger span,
+.info strong,
+.info small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-
-.trigger-label {
-    overflow: hidden;
-    text-overflow: ellipsis;
+.trigger .dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #adbab9;
 }
-
-.trigger-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    flex-shrink: 0;
+.trigger .dot.live {
+  background: #149978;
 }
-
-.trigger-dot--on {
-    background: #22c55e;
+.trigger .dot.waiting {
+  background: #db9227;
 }
-
-.trigger-dot--off {
-    background: rgba(24, 24, 27, 0.2);
+.picker {
+  overflow: auto;
+  overscroll-behavior: contain;
+  max-height: calc(100dvh - 78px);
+  border-radius: 18px;
+  box-shadow: 0 14px 42px #143f3721;
+  line-height: 1.6;
 }
-
-.trigger-chevron {
-    opacity: 0.4;
-    flex-shrink: 0;
+header {
+  padding: 12px 14px 10px 18px;
+  gap: 3px;
 }
-
-.device-dropdown {
-    background: rgb(var(--v-theme-surface));
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    box-shadow: 0 4px 24px rgba(0, 0, 0, 0.08);
-    overflow: hidden;
-    min-width: 300px;
-    margin-top: 4px;
+header strong {
+  margin-right: auto;
+  font-size: 15px;
 }
-
-.dd-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 12px 14px 8px;
+button {
+  cursor: pointer;
+  transition: background-color 0.14s;
 }
-
-.dd-title {
-    font-size: 13px;
-    font-weight: 600;
-    color: rgba(24, 24, 27, 0.55);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
+button:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
-
-.dd-actions {
-    display: flex;
-    gap: 4px;
-    align-items: center;
+.icon,
+.link,
+.status,
+.picker :deep(.dd-icon-btn) {
+  color: #26675c;
+  border-radius: 8px;
+  padding: 6px;
+  flex-shrink: 0;
 }
-
-.dd-icon-btn {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 30px;
-    height: 30px;
-    border: none;
-    border-radius: 8px;
-    background: transparent;
-    cursor: pointer;
-    color: rgba(24, 24, 27, 0.5);
-    transition: background 0.15s;
+.icon:hover,
+.link:hover,
+.phone-main:hover,
+.trigger:hover,
+.add:hover {
+  background: #eef6f4;
 }
-
-.dd-icon-btn:hover {
-    background: rgba(24, 24, 27, 0.06);
+.list {
+  padding: 0 10px;
 }
-
-.dd-section {
-    padding: 0 14px 10px;
+.phone-main {
+  flex: 1;
+  min-width: 0;
+  border-radius: 12px;
+  padding: 10px;
+  text-align: left;
 }
-
-.dd-empty {
-    padding: 16px 14px;
-    text-align: center;
+.phone {
+  border-radius: 12px;
 }
-
-.dd-list {
-    padding: 0 6px 4px;
+.phone.current {
+  background: #eef8f5;
+  padding-right: 8px;
 }
-
-.dd-item {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    width: 100%;
-    padding: 8px 8px;
-    border: none;
-    border-radius: 8px;
-    background: transparent;
-    cursor: pointer;
-    text-align: left;
-    transition: background 0.15s;
+.info {
+  min-width: 0;
+  flex: 1;
 }
-
-.dd-item:hover {
-    background: rgba(24, 24, 27, 0.04);
+.info strong,
+.info small {
+  display: block;
 }
-
-.dd-item-icon {
-    width: 36px;
-    height: 36px;
-    border-radius: 8px;
-    background: rgba(24, 24, 27, 0.04);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
+.info strong {
+  font-size: 14px;
 }
-
-.dd-item-info {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
+.info small {
+  color: #647b77;
+  letter-spacing: 0.3px;
+  font-size: 12px;
 }
-
-.dd-item-name {
-    font-size: 13px;
-    font-weight: 500;
-    color: rgba(24, 24, 27, 0.85);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+.glyph {
+  background: #eef5f3;
+  padding: 9px;
+  color: #337b6a;
+  border-radius: 10px;
 }
-
-.dd-item-serial {
-    font-size: 11px;
-    color: rgba(24, 24, 27, 0.4);
+.empty {
+  padding: 12px 10px;
+  color: #536b67;
 }
-
-.dd-footer {
-    padding: 8px 14px 12px;
-    border-top: 1px solid var(--border);
+.hint {
+  margin: 0 13px 10px;
+  border-radius: 12px;
+  background: #eff9f6;
+  padding: 14px;
+  overflow-wrap: anywhere;
 }
-
-.dd-close-btn {
-    width: 100%;
-    padding: 6px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: transparent;
-    font-size: 13px;
-    font-weight: 500;
-    color: rgba(24, 24, 27, 0.6);
-    cursor: pointer;
-    transition: background 0.15s, border-color 0.15s;
+.warning {
+  color: #70491b;
+  background: #fff7e8;
 }
-
-.dd-close-btn:hover {
-    background: rgba(24, 24, 27, 0.03);
-    border-color: var(--border-hover);
+.hint b {
+  font-size: 14px;
+}
+.hint p {
+  margin: 6px 0;
+}
+summary {
+  cursor: pointer;
+  margin-top: 6px;
+  font-weight: 550;
+}
+.command {
+  margin: 8px 0;
+  background: white;
+  padding: 6px 9px;
+  justify-content: space-between;
+  border-radius: 8px;
+}
+.command code {
+  user-select: all;
+}
+.command button {
+  font-weight: 600;
+}
+.primary,
+.add {
+  justify-content: center;
+  border-radius: 9px;
+  padding: 8px 14px;
+  font-weight: 600;
+}
+.primary {
+  margin-top: 12px;
+  background: #156759;
+  color: white;
+}
+.primary:hover {
+  background: #105348;
+}
+footer {
+  padding: 10px 14px 14px;
+}
+.add {
+  width: 100%;
+  background: #f0f7f4;
+  color: #156759;
+}
+.target {
+  font-weight: 600;
+}
+@media (max-width: 560px) {
+  :global(.md-usb-menu.v-overlay__content) {
+    left: 12px !important;
+    right: 12px !important;
+    width: calc(100vw - 24px) !important;
+    max-width: calc(100vw - 24px) !important;
+  }
 }
 </style>

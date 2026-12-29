@@ -12,7 +12,7 @@ const props = defineProps({
     direction: {
         type: String,
         default: 'vertical',
-        validator: (value) => ['vertical', 'horizontal'].includes(value),
+        validator: (value) => ['vertical', 'horizontal'].includes(String(value)),
     },
 });
 
