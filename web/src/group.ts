@@ -64,6 +64,8 @@ export function createGroup() {
       )
     )
       return "请等待所选手机投屏就绪";
+    if (members.some((s) => s.automation?.recorder?.recording.value))
+      return "请先完成操作录制";
     if (members.some((s) => s.state.region))
       return "请先还原所选手机的局部投屏";
     if (
@@ -119,6 +121,7 @@ export function createGroup() {
     );
   }
   function key(source: Session, keyCode: AndroidKeyCode) {
+    source.automation?.recorder?.recordKey(keyCode);
     void sendKey(source, keyCode).catch(console.warn);
     if (
       keyCode === AndroidKeyCode.AndroidBack ||

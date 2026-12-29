@@ -99,6 +99,7 @@ const injectTouch = (action: AndroidMotionEventAction, e: PointerEvent) => {
         buttons: e.buttons,
     };
     recordTouch(packet);
+    automation.recorder.recordTouch(packet);
     void state.scrcpy.controller.injectTouch(packet).catch(console.warn);
     group.touch(session, packet);
 };
@@ -150,6 +151,7 @@ const handlePointerUp = (e: PointerEvent) => {
 };
 
 const handlePointerCancel = (e: PointerEvent) => {
+    automation.recorder.cancelTouch(e.pointerType === 'mouse' ? ScrcpyPointerId.Finger : BigInt(e.pointerId));
     if (!touchPipelineReady()) return;
 
     if (activePointers.has(e.pointerId)) {
@@ -160,6 +162,7 @@ const handlePointerCancel = (e: PointerEvent) => {
 
 /** 浏览器意外释放 capture 时补发 Up，防止设备端一直按住 */
 const handleLostPointerCapture = (e: PointerEvent) => {
+    if (activePointers.has(e.pointerId)) automation.recorder.cancelTouch(e.pointerType === 'mouse' ? ScrcpyPointerId.Finger : BigInt(e.pointerId));
     if (!touchPipelineReady()) return;
     if (!activePointers.has(e.pointerId)) return;
     activePointers.delete(e.pointerId);
@@ -195,7 +198,8 @@ const handleKeyEvent = (e: KeyboardEvent) => {
 
     const { type, code, ctrlKey, metaKey } = e;
 
-    const binding=automation.enabled.value && !ctrlKey && !metaKey && !e.altKey && automation.bindings.value.find(item=>item.code===code);
+    if (automation.recorder.recording.value && code === "Escape") return;
+    const binding=!automation.recorder.recording.value && automation.enabled.value && !ctrlKey && !metaKey && !e.altKey && automation.bindings.value.find(item=>item.code===code);
     if(binding){
         if(type==="keydown" && !e.repeat && !studio.mode.value && !state.region && !activePointers.size){
             if(group.active.value.includes(session)){group.message.value='请先停止群控，再使用键位映射';return}

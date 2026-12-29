@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch, nextTick } from "vue";
 import {
   actions,
+  direction,
+  titleOf,
   step,
   validStep,
   type Step,
@@ -11,16 +13,90 @@ import { useSession } from "../session";
 import { useWorkbench } from "../workbench";
 const { state, studio, automation, phone } = useSession();
 const { enabled, bindings, scripts, warning, running } = automation;
-const { group } = useWorkbench();
+const { group, sessions } = useWorkbench();
 const emit = defineEmits(["run"]);
-const mapping = ref(true),
+const mapping = ref(false),
   preview = ref(""),
   code = ref(""),
   current = ref(step()),
   editing = ref(-1);
-const draft = ref<Step[]>([]),
-  name = ref(""),
-  selected = ref("");
+const { draft, scriptName: name, scriptId: selected, recorder } = automation;
+const steps = ref<HTMLElement>();
+const icons = [
+  "gesture-tap",
+  "gesture-swipe",
+  "timer-outline",
+  "arrow-left",
+  "home-outline",
+  "view-grid-outline",
+];
+function setMode(keys: boolean) {
+  if (mapping.value === keys) return;
+  mapping.value = keys;
+  current.value = step();
+  editing.value = -1;
+  warning.value = "";
+}
+function record() {
+  if (running.value || studio.mode.value) {
+    warning.value = "请先停止手势录制或回放";
+    return;
+  }
+  if (sessions.value.some((s) => s.automation.recorder.recording.value)) {
+    warning.value = "请先完成另一台手机的录制";
+    return;
+  }
+  if (!recorder.begin()) return;
+  group.stop("录制操作时已停止群控");
+  editing.value = -1;
+  choose("点击");
+  emit("run");
+}
+function scrollEnd() {
+  nextTick(() => {
+    if (steps.value) steps.value.scrollTop = steps.value.scrollHeight;
+  });
+}
+watch(() => draft.value.length, scrollEnd);
+function quick(t: Action) {
+  choose(t);
+  if (!mapping.value && editing.value < 0 && !spatial.value && t !== "等待")
+    add();
+}
+function changeDraft(e: Event) {
+  const picker = e.target as HTMLSelectElement;
+  const saved = scripts.value.find((s) => s.name === selected.value);
+  if (
+    draft.value.length &&
+    (saved?.name !== name.value.trim() ||
+      JSON.stringify(saved?.steps) !== JSON.stringify(draft.value)) &&
+    !confirm("当前步骤还没保存，切换脚本会丢失修改。继续切换？")
+  ) {
+    picker.value = selected.value;
+    return;
+  }
+  selected.value = picker.value;
+  load();
+}
+function resetDraft() {
+  if (draft.value.length && !confirm("清空当前步骤？已保存的脚本会保留。"))
+    return;
+  selected.value = "";
+  load();
+}
+function preset(axis: "x" | "y", forward: boolean) {
+  current.value = {
+    ...step("滑动"),
+    ms: current.value.ms,
+    ...(axis === "x"
+      ? { x: forward ? 25 : 75, toX: forward ? 75 : 25, y: 50, toY: 50 }
+      : { y: forward ? 25 : 75, toY: forward ? 75 : 25 }),
+  };
+}
+const waitSeconds = computed({
+  get: () => current.value.ms / 1000,
+  set: (v: number) => (current.value.ms = Math.round(v * 1000)),
+});
 const spatial = computed(() => ["点击", "滑动"].includes(current.value.type));
 const swipe = computed(() => current.value.type === "滑动");
 let version = 0;
@@ -36,17 +112,25 @@ async function refresh() {
     warning.value = "请等待画面就绪后再刷新";
   }
 }
+defineExpose({ refresh, scrollEnd });
 onMounted(refresh);
 onUnmounted(() => {
   version++;
   URL.revokeObjectURL(preview.value);
 });
 function choose(t: Action) {
+  warning.value = "";
   current.value = step(t);
 }
+let origin: { x: number; y: number; type: Action };
 function pick(e: PointerEvent) {
   const img = e.currentTarget as HTMLElement;
-  if (!spatial.value) return;
+  if (
+    !e.isPrimary ||
+    !spatial.value ||
+    (e.type === "pointerdown" && e.button !== 0)
+  )
+    return;
   if (e.type === "pointerdown") img.setPointerCapture(e.pointerId);
   else if (!img.hasPointerCapture(e.pointerId)) return;
   const r = img.getBoundingClientRect();
@@ -54,8 +138,17 @@ function pick(e: PointerEvent) {
     Math.max(0, Math.min(100, Math.round(v * 1000) / 10));
   const x = pct((e.clientX - r.left) / r.width),
     y = pct((e.clientY - r.top) / r.height);
-  if (e.type === "pointerdown" || !swipe.value)
+  if (e.type === "pointerdown") {
+    origin = { x: e.clientX, y: e.clientY, type: current.value.type };
     Object.assign(current.value, { x, y });
+  } else if (
+    origin?.type === "点击" &&
+    !swipe.value &&
+    Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > 5
+  ) {
+    current.value.type = "滑动";
+    current.value.ms = 300;
+  }
   if (swipe.value) Object.assign(current.value, { toX: x, toY: y });
 }
 function listen(e: KeyboardEvent) {
@@ -72,25 +165,35 @@ function listen(e: KeyboardEvent) {
   } else warning.value = "请按字母、数字、空格或方向键";
 }
 function summary(s: Step) {
-  if (s.type === "等待") return s.type + " " + s.ms + " ms";
-  if (s.type === "点击" || s.type === "滑动")
+  if (s.type === "等待") return "等待 " + s.ms / 1000 + " 秒";
+  if (s.type === "滑动") return direction(s) + "滑动 · " + s.ms + " ms";
+  if (s.type === "点击")
     return (
-      s.type +
-      " " +
+      (s.ms >= 500 ? "长按" : "点击") +
+      " (" +
       s.x +
       "%, " +
       s.y +
-      "%" +
-      (s.type === "滑动" ? " → " + s.toX + "%, " + s.toY + "%" : "") +
-      " · " +
+      "%) · " +
       s.ms +
       " ms"
     );
-  return s.type;
+  return titleOf(s.type);
 }
 function add() {
+  if (
+    swipe.value &&
+    current.value.x === current.value.toX &&
+    current.value.y === current.value.toY
+  ) {
+    warning.value = "请在预览图上按住拖动，或者选择滑动方向";
+    return;
+  }
   if (!validStep(current.value)) {
-    warning.value = "坐标范围 0 至 100，时长 16 至 60000 毫秒";
+    warning.value =
+      current.value.type === "等待"
+        ? "等待时间应在 0.016 到 60 秒之间"
+        : "坐标范围 0 至 100，时长 16 至 60000 毫秒";
     return;
   }
   const copy = { ...current.value };
@@ -114,6 +217,7 @@ function move(i: number, delta: number) {
   editing.value = -1;
 }
 function load() {
+  choose("点击");
   const script = scripts.value.find((s) => s.name === selected.value);
   draft.value = script?.steps.map((s) => ({ ...s })) || [];
   name.value = selected.value;
@@ -132,6 +236,7 @@ function save() {
     { name: title, steps: draft.value.map((s) => ({ ...s })) },
   ];
   selected.value = title;
+  studio.notice.value = "已保存脚本「" + title + "」";
 }
 function remove() {
   if (!confirm("删除脚本「" + selected.value + "」？")) return;
@@ -162,11 +267,11 @@ function run() {
 <template>
   <section class="automation">
     <div class="row">
-      <button :class="{ active: mapping }" @click="mapping = true">
-        键位映射
-      </button>
-      <button :class="{ active: !mapping }" @click="mapping = false">
+      <button :class="{ active: !mapping }" @click="setMode(false)">
         操作脚本
+      </button>
+      <button :class="{ active: mapping }" @click="setMode(true)">
+        键位映射
       </button>
       <label v-if="mapping"
         ><input type="checkbox" v-model="enabled" />启用映射</label
@@ -175,6 +280,20 @@ function run() {
         <v-icon size="16">mdi-refresh</v-icon> 刷新画面
       </button>
     </div>
+    <div class="record" v-if="!mapping">
+      <button class="active" :disabled="running" @click="record">
+        <v-icon size="17">mdi-record-circle-outline</v-icon>
+        {{ draft.length ? "继续录制" : "录制操作" }}
+      </button>
+      <div>
+        录制时直接操作手机画面。按住拖动即可录下滑动，返回、回桌面和最近任务用上方按钮。<br />
+        <span
+          >两次操作之间停顿 0.3 秒以上，自动添加等待。按 Esc
+          完成，步骤可编辑。</span
+        >
+      </div>
+    </div>
+    <p v-if="warning" role="alert">{{ warning }}</p>
     <div class="layout">
       <div class="stage">
         <div
@@ -212,15 +331,15 @@ function run() {
       </div>
       <div class="controls">
         <div v-if="!mapping" class="row">
-          <select v-model="selected" @change="load" aria-label="选择脚本">
+          <select :value="selected" @change="changeDraft" aria-label="选择脚本">
             <option value="">新建脚本</option>
             <option v-for="s in scripts" :key="s.name">{{ s.name }}</option>
           </select>
           <button v-if="selected" @click="remove">删除脚本</button>
+          <button v-if="draft.length" @click="resetDraft">新建</button>
         </div>
-        <div class="row">
+        <div class="row" v-if="mapping">
           <input
-            v-if="mapping"
             class="key"
             placeholder="点击后按键"
             aria-label="绑定按键"
@@ -228,62 +347,64 @@ function run() {
             :value="code.replace(/^Key/, '')"
             @keydown="listen"
           />
-          <select
-            aria-label="动作"
-            :value="current.type"
-            @change="
-              choose(($event.target as HTMLSelectElement).value as Action)
-            "
-          >
-            <option
-              v-for="a in actions"
-              v-show="!mapping || a !== '等待'"
-              :key="a"
-            >
-              {{ a }}
-            </option>
-          </select>
-          <label v-if="spatial || current.type === '等待'"
-            ><input
-              type="number"
-              min="16"
-              max="60000"
-              v-model.number="current.ms"
-              aria-label="时长"
-            />
-            ms</label
-          >
+          选择下方动作，再保存映射
         </div>
-        <p v-if="spatial">
-          {{
-            swipe ? "在预览图拖动，从 1 滑到 2" : "点击预览图选取位置"
-          }}，坐标按手机原始画面计算。
+        <div class="choices" role="group" aria-label="动作">
+          <button
+            v-for="(a, i) in actions"
+            :key="a"
+            v-show="!mapping || a !== '等待'"
+            :class="{ chosen: current.type === a }"
+            :aria-pressed="current.type === a"
+            @click="quick(a)"
+          >
+            <v-icon size="17">{{ "mdi-" + icons[i] }}</v-icon
+            >{{ titleOf(a) }}
+          </button>
+        </div>
+        <template v-if="spatial">
+          <p>
+            {{
+              swipe
+                ? "在预览图按住鼠标，从 1 拖到 2，或选一个方向。"
+                : "在预览图单击选点，按住拖动可切换为滑动。"
+            }}预览不会操作手机。
+          </p>
+          <div class="row" v-if="swipe">
+            <button @click="preset('y', false)">↑ 上滑</button>
+            <button @click="preset('y', true)">↓ 下滑</button>
+            <button @click="preset('x', false)">← 左滑</button>
+            <button @click="preset('x', true)">→ 右滑</button>
+          </div>
+        </template>
+        <div v-if="current.type === '等待'" class="row wait">
+          <label
+            >等待
+            <input
+              type="number"
+              min="0.016"
+              max="60"
+              step="0.1"
+              v-model.number="waitSeconds"
+              aria-label="等待秒数"
+            />
+            秒</label
+          >
+          <button v-for="v in [0.5, 1, 2, 5]" :key="v" @click="waitSeconds = v">
+            {{ v }} 秒
+          </button>
+        </div>
+        <p v-else-if="!mapping && !spatial && editing < 0">
+          点击导航动作会直接添加一步，运行脚本时才会操作手机。
         </p>
-        <div class="row" v-if="spatial">
-          <label
-            >X
-            <input
-              type="number"
-              v-model.number="current.x"
-              min="0"
-              max="100"
-            />%</label
-          >
-          <label
-            >Y
-            <input
-              type="number"
-              v-model.number="current.y"
-              min="0"
-              max="100"
-            />%</label
-          >
-          <template v-if="swipe">
+        <details v-if="spatial">
+          <summary>微调坐标（%）</summary>
+          <div class="row">
             <label
-              >→ X
+              >X
               <input
                 type="number"
-                v-model.number="current.toX"
+                v-model.number="current.x"
                 min="0"
                 max="100"
               />%</label
@@ -292,14 +413,46 @@ function run() {
               >Y
               <input
                 type="number"
-                v-model.number="current.toY"
+                v-model.number="current.y"
                 min="0"
                 max="100"
               />%</label
             >
-          </template>
-        </div>
-        <div class="row">
+            <template v-if="swipe">
+              <label
+                >→ X
+                <input
+                  type="number"
+                  v-model.number="current.toX"
+                  min="0"
+                  max="100"
+                />%</label
+              >
+              <label
+                >Y
+                <input
+                  type="number"
+                  v-model.number="current.toY"
+                  min="0"
+                  max="100"
+                />%</label
+              >
+            </template>
+          </div>
+        </details>
+        <div
+          class="row"
+          v-if="mapping || spatial || current.type === '等待' || editing >= 0"
+        >
+          <label v-if="spatial"
+            >{{ swipe ? "滑动" : "按住" }}时长<input
+              type="number"
+              min="16"
+              max="60000"
+              v-model.number="current.ms"
+              aria-label="时长"
+            />毫秒</label
+          >
           <button
             class="active"
             :disabled="mapping && (!code || current.type === '等待')"
@@ -328,9 +481,13 @@ function run() {
           </div>
         </template>
         <template v-else>
-          <div class="steps">
+          <strong>步骤 · {{ draft.length }}</strong>
+          <span class="hint" v-if="draft.length"
+            >点击步骤可修改，↑ ↓ 调整顺序</span
+          >
+          <div class="steps" ref="steps">
             <p v-if="!draft.length">
-              逐步添加点击、滑动、等待或导航动作，点击步骤可修改。
+              点「录制操作」开始，或手动添加步骤。返回、回桌面和最近任务点一下即可添加。
             </p>
             <div class="item" v-for="(s, i) in draft" :key="i">
               <button
@@ -385,7 +542,6 @@ function run() {
         <p v-if="!phone.raw.serialNumber">
           设备没有 USB 序列号，设置仅本次有效。
         </p>
-        <p v-if="warning" role="alert">{{ warning }}</p>
       </div>
     </div>
   </section>
@@ -395,9 +551,63 @@ function run() {
   font-size: 13px;
   color: #1b4840;
 }
+.record {
+  background: #eaf6f1;
+  padding: 12px 14px;
+  border-radius: 12px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  line-height: 1.65;
+  margin-bottom: 14px;
+}
+.record button {
+  padding: 10px 14px;
+}
+.record span {
+  color: #50756c;
+}
+.hint {
+  margin-left: 10px;
+  font-size: 12px;
+  color: #57756e;
+}
+.controls {
+  min-width: 0;
+}
+.choices {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.choices button {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 3px;
+}
+.choices .chosen {
+  background: #ddf2e9;
+  box-shadow: inset 0 0 0 1px #3e977c;
+  color: #145749;
+  font-weight: 600;
+}
+.wait {
+  margin-top: 14px;
+}
+details {
+  margin-bottom: 12px;
+}
+summary {
+  cursor: pointer;
+  margin-bottom: 8px;
+  color: #466961;
+}
 .layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr);
+  grid-template-columns: minmax(0, 0.88fr) minmax(0, 1.2fr);
   gap: 16px;
 }
 .stage {
@@ -496,7 +706,7 @@ button:disabled {
   margin-left: auto;
 }
 .steps {
-  max-height: 190px;
+  max-height: 150px;
   overflow: auto;
   margin: 8px 0;
 }
@@ -509,6 +719,60 @@ p[role="alert"] {
   color: #9a3b22;
 }
 @media (max-width: 740px) {
+  .record {
+    background: #eaf6f1;
+    padding: 12px 14px;
+    border-radius: 12px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+    line-height: 1.65;
+    margin-bottom: 14px;
+  }
+  .record button {
+    padding: 10px 14px;
+  }
+  .record span {
+    color: #50756c;
+  }
+  .hint {
+    margin-left: 10px;
+    font-size: 12px;
+    color: #57756e;
+  }
+  .controls {
+    min-width: 0;
+  }
+  .choices {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .choices button {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: 6px;
+    padding: 9px 3px;
+  }
+  .choices .chosen {
+    background: #ddf2e9;
+    box-shadow: inset 0 0 0 1px #3e977c;
+    color: #145749;
+    font-weight: 600;
+  }
+  .wait {
+    margin-top: 14px;
+  }
+  details {
+    margin-bottom: 12px;
+  }
+  summary {
+    cursor: pointer;
+    margin-bottom: 8px;
+    color: #466961;
+  }
   .layout {
     grid-template-columns: 1fr;
   }

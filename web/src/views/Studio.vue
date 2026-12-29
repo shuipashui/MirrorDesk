@@ -36,6 +36,13 @@ async function send() {
   }
 }
 const props = defineProps({ connected: Boolean });
+const automationPanel = ref();
+function review() {
+  automation.recorder.finish();
+  tab.value = "自动化";
+  open();
+  automationPanel.value?.scrollEnd();
+}
 const dialog = ref(),
   tab = ref("截图"),
   canvas = ref(),
@@ -126,6 +133,8 @@ watch(notice, (msg, _, cleanup) => {
   cleanup(() => clearTimeout(timeout));
 });
 function open() {
+  automation.recorder.finish();
+  if (tab.value === "自动化") automationPanel.value?.refresh();
   sample();
   dialog.value.showModal();
   load();
@@ -135,8 +144,14 @@ async function edit() {
   open();
   await capture();
 }
-defineExpose({ open, edit });
+defineExpose({ open, edit, review });
 const cancel = (e) => {
+  if (e.key === "Escape" && automation.recorder.recording.value) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    review();
+    return;
+  }
   if (e.key === "Escape" && automation.running.value) {
     e.preventDefault();
     e.stopImmediatePropagation();
@@ -603,10 +618,18 @@ function series(i) {
         </button>
       </div>
     </section>
-    <AutomationPanel v-else-if="tab === '自动化'" @run="dialog.close()" />
+    <AutomationPanel
+      ref="automationPanel"
+      v-else-if="tab === '自动化'"
+      @run="dialog.close()"
+    />
     <TransferPanel v-else-if="tab === '文件'" />
     <section v-else-if="tab === '手势'">
       <h2>手势录制</h2>
+      <div v-if="connected" class="row">
+        <button @click="tab = '自动化'">前往操作脚本 →</button>
+        需要等待、返回、回桌面或编辑步骤时，使用操作脚本。
+      </div>
       <p>
         只记录投屏区的单指点击、长按和滑动，最多 4000
         个触控事件。新录制覆盖上一次。断开这台手机后清空，按 Esc 停止。

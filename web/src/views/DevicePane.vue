@@ -2,6 +2,7 @@
 import { computed, provide, ref, watch, nextTick } from "vue";
 import { sessionKey, type Session } from "../session";
 import { useWorkbench } from "../workbench";
+import { navigation } from "../automation";
 import { rememberMode } from "../inputMode";
 import Studio from "./Studio.vue";
 import DeviceShell from "../components/Device/DeviceShell.vue";
@@ -50,6 +51,7 @@ async function switchMode(choice: string) {
     return;
   }
   if (
+    props.session.automation.recorder.recording.value ||
     props.session.recorder.recording ||
     props.session.studio.mode.value ||
     props.session.automation.running.value
@@ -107,7 +109,11 @@ async function failure(reason: string) {
   mountedVideo.value = true;
 }
 const dragOver = ref(false);
-const { transfer } = props.session;
+const { transfer, automation } = props.session;
+const { recording, last } = automation.recorder;
+watch(recording, (active) => {
+  if (active) manager.value = false;
+});
 const { busy, percent, status } = transfer;
 function drag(e: DragEvent) {
   if (!e.dataTransfer.types.includes("Files")) return;
@@ -125,6 +131,7 @@ async function drop(e: DragEvent) {
 }
 function manage() {
   if (role.value >= 0) group.stop("打开设备管理，群控已停止");
+  if (recording.value) automation.recorder.finish();
   manager.value = !manager.value;
 }
 const name =
@@ -197,6 +204,24 @@ const name =
         <v-icon size="18">mdi-close</v-icon>
       </button>
     </header>
+    <div class="record-strip" v-if="recording">
+      <span role="status"
+        >● 录制中 · {{ automation.draft.value.length }} 步
+        <span v-if="last">· {{ last }}</span></span
+      >
+      <button
+        v-for="key of navigation"
+        :key="key.code"
+        @click="group.key(session, key.code)"
+      >
+        {{ key.type === "桌面" ? "回桌面" : key.type }}
+      </button>
+      <button class="finish" @click="studio.review()">完成录制</button>
+      <small
+        >按住鼠标左键拖动可录滑动，停顿满 0.3
+        秒自动记为等待。滚轮不录入。</small
+      >
+    </div>
     <div class="body">
       <div
         class="screen"
@@ -250,6 +275,42 @@ const name =
   </section>
 </template>
 <style scoped>
+.record-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  background: #fff8f4;
+  color: #993e2c;
+  padding: 5px 9px;
+  font-size: 12px;
+  border-bottom: 1px solid #f3ddd6;
+}
+.record-strip > span {
+  margin-right: auto;
+  font-weight: 600;
+}
+.record-strip small {
+  width: 100%;
+  font-size: 12px;
+  color: #78584e;
+  background: none;
+  padding: 0;
+  font-weight: 400;
+}
+.record-strip button {
+  background: white;
+  border: 1px solid #eedad5;
+  padding: 4px 7px;
+}
+.record-strip button:hover {
+  background: #ffe6df;
+}
+.record-strip .finish,
+.record-strip .finish:hover {
+  background: #aa382e;
+  color: white;
+}
 .pane {
   display: flex;
   flex-direction: column;
