@@ -56,6 +56,7 @@ class WebView:
         self.window = win = tk.Toplevel(app, bg="#eef2f7")
         win.withdraw()
         win.title("设计指南  ·  交互示例")
+        win.iconphoto(False, *(icon(app, "web", size, "#ffffff", "#2459de") for size in (16, 32, 48)))
         win.protocol("WM_DELETE_WINDOW", close)
         p = app.px
         self.index = 0
@@ -149,6 +150,8 @@ class WebView:
             self.select(0)
             if app.config_data.get("web_side") == "left":
                 self.set_side("left", remember=False)
+            win.update_idletasks()
+            self.taskbar_group("MirrorDesk.WebView")
             win.state("zoomed")
             # Tkhtml maps replacement widgets on its first window layout event.
             win.update()
@@ -579,10 +582,17 @@ class WebView:
         if event.widget in (self.window, self.page.html) and event.width > 1:
             self.resize(self.window.winfo_width(), self.window.winfo_height())
 
+    def taskbar_group(self, app_id):
+        try:
+            mw.set_taskbar_group(self.window, app_id)
+        except OSError as exc:
+            self.app.log(f"网页模式任务栏分组失败：{exc}")
+
     def destroy(self):
         self.closed = True
         self.cancel_pick()
         self.video.detach()
+        self.taskbar_group(None)
         self.window.destroy()
 
 

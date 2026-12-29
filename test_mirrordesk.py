@@ -11,7 +11,7 @@ import sidebar
 import projection_keys
 import web_view
 import device_watch
-from desktop import PRESETS
+from desktop import PRESETS, QUICK_DEFAULTS, quick_layout
 import queue
 import os
 from app import MirrorDesk, Device, RecordingSettings
@@ -710,6 +710,63 @@ class DesktopTests(unittest.TestCase):
             first(1, "")
             self.assertIs(w.media_playing, False)
 
+    def test_custom_quick_rows_and_media_group(self):
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        defaults = [list(row) for row in QUICK_DEFAULTS]
+        with patch.dict(w.config_data), patch.object(w, "save_config") as save:
+            try:
+                w.open_settings()
+                win = w.dialogs["设置"]
+                def widgets(parent):
+                    for child in parent.winfo_children():
+                        yield child
+                        yield from widgets(child)
+
+                def find(label):
+                    w.update()
+                    return next(t for t in widgets(win) if t.winfo_ismapped()
+                                and "text" in t.keys() and t.cget("text").strip() == label)
+
+                find("主页图标").invoke()
+                with patch.object(tk.Menu, "tk_popup"):
+                    find("添加").invoke()
+                    menu = win._quick_menu
+                    group = w.nametowidget(menu.entrycget(0, "menu"))
+                    self.assertEqual(group.entrycget(1, "label").strip(), "局部投屏")
+                    group.invoke(1)
+                self.assertEqual(w.quick_rows[0], defaults[0]+["crop"])
+                w.replace_quick(1, 4, "keyboard")
+                self.assertEqual([len(row) for row in w.quick_rows], [5, 5])
+                self.assertEqual(len(w.media_buttons), 3)
+                w.geometry(f"{w.px(800)}x{w.px(540)}")
+                w.update()
+                for button, _ in w.quick_buttons:
+                    self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
+                w.replace_quick(0, 0, "media")
+                self.assertEqual(w.quick_rows[1][3], "apps")
+                self.assertEqual(w.quick_rows[0][0], "media")
+                w.replace_quick(0, 0, None)
+                self.assertFalse(w.media_buttons)
+                w.set_media_icon(True)
+                w.replace_quick(0, 4, "media")
+                self.assertEqual(w.media_buttons[1].cget("image")[0], str(w.playback_icons[True][0]))
+                self.assertEqual(quick_layout(w.config_data["quick_rows"], w.quick_actions), w.quick_rows)
+                self.assertTrue(save.called)
+                find("恢复默认布局").invoke()
+                self.assertEqual(w.quick_rows, defaults)
+            finally:
+                if "设置" in w.dialogs:
+                    w.dialogs["设置"].destroy()
+                w.save_quick(defaults)
+
+    def test_quick_layout_rejects_unknown_and_overflow(self):
+        actions = self.ui.quick_actions
+        self.assertEqual(quick_layout([None, []], actions), [list(row) for row in QUICK_DEFAULTS])
+        self.assertEqual(quick_layout([["apps", {}, "files", "install", "info", "media", "home"],
+                                      ["apps", "unknown", "back"]], actions),
+                         [["apps", "files", "install", "info", "media"], ["back"]])
+
     def test_media_buttons(self):
         w = self.ui
         previous, toggle, following = w.media_buttons
@@ -1309,6 +1366,19 @@ class DesktopTests(unittest.TestCase):
                 keys.targets = ()
                 w.f4_enabled.set(True)
                 keys.configure()
+
+    def test_web_taskbar_identity_lifetime(self):
+        w = self.ui
+        with patch.object(app.mirror_window, "EmbeddedVideo") as video, \
+             patch.object(app.mirror_window, "window_bounds", return_value=((0,0,360,720),(0,0,1920,1200))), \
+             patch.object(app.mirror_window, "set_taskbar_group") as group:
+            video.return_value.ratio = .48
+            page = web_view.WebView(w, Mock(), 123, Mock())
+            try:
+                group.assert_called_once_with(page.window, "MirrorDesk.WebView")
+            finally:
+                page.destroy()
+            group.assert_called_with(page.window, None)
 
     def test_web_restore_left_portrait_before_mount(self):
         w = self.ui

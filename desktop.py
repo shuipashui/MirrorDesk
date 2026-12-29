@@ -25,6 +25,23 @@ KEYBOARD_MODES = {
     "pc": "电脑输入法选字",
     "keys": "普通按键（游戏）",
 }
+QUICK_DEFAULTS = (("apps", "files", "install", "info"), ("back", "home", "tasks", "media"))
+QUICK_LIMIT = 5
+
+
+def quick_layout(saved, actions):
+    """Read two ordered rows without accepting duplicate or unknown actions."""
+    if not isinstance(saved, list) or len(saved) != 2 or not all(isinstance(row, list) for row in saved):
+        return [list(row) for row in QUICK_DEFAULTS]
+    rows, seen = [[], []], set()
+    for row, items in zip(rows, saved):
+        for item in items:
+            if isinstance(item, str) and item in actions and item not in seen:
+                row.append(item)
+                seen.add(item)
+                if len(row) == QUICK_LIMIT:
+                    break
+    return rows if seen else [list(row) for row in QUICK_DEFAULTS]
 
 
 def switch_icon(parent, enabled):
@@ -118,6 +135,7 @@ class Desktop:
                     padding=(p(2), p(6)), font=(FONT, 9))
         s.configure("TCombobox", padding=6)
         s.configure("TEntry", padding=5)
+        s.configure("Compact.Tool.TButton", font=(FONT, 9))
         for name, bg, fg, edge, hover in [
                 ("Clear.TButton", WHITE, "#536375", "#d7dee5", "#eef2f6"),
                 ("Paste.TButton", "#e3ebf4", "#294768", "#d2deeb", "#d3e2f2")]:
@@ -308,57 +326,39 @@ class Desktop:
         self.device_details = ttk.Label(details, style="Sub.TLabel", width=1)
         self.device_details.pack(side="left", fill="x", expand=True)
         self.summary.bind("<Configure>", lambda e: self.device_details.configure(wraplength=max(p(300), e.width-4)))
-        quick = ttk.Frame(self.summary)
-        quick.grid(row=2, column=0, sticky="nsew")
-        quick.rowconfigure(0, weight=2)
-        quick.rowconfigure(1, weight=1)
-        self.quick_buttons = []
-        for i, (symbol, text, fn, key) in enumerate([
-                ("app_window", "应用投屏", lambda: app_projection.picker(self), None),
-                ("folder", "手机文件", self.open_file_browser, "file_browser"),
-                ("install", "安装 APK", self.install_apk, "apk_install"),
-                ("info", "设备信息", self.load_device_info, "device_info"),
-                ("back", "返回", lambda: self.send_keyevent(4), None),
-                ("home", "主页", lambda: self.send_keyevent(3), None),
-                ("tasks", "多任务", lambda: self.send_keyevent(187), None)]):
-            row, col = divmod(i, 4)
-            quick.columnconfigure(col, weight=1, uniform="quick")
-            btn = self.make_button(quick, text, fn, action_key=key, style="Tool.TButton")
-            size = p(18 if row else 23)
-            regular = icon(self, symbol, size, BLUE if not row else SLATE, SOFT)
-            hover = icon(self, symbol, size, BLUE, "#dbe8ff")
-            disabled = icon(self, symbol, size, "#8392a6", "#f1f4f8")
-            btn.configure(image=(regular, "disabled", disabled, "active", hover),
-                          compound="left" if row else "top", cursor="hand2", padding=(p(4), p(4)))
-            btn.grid(row=row, column=col, sticky="nsew", padx=(p(7) if col else 0, 0),
-                     pady=(p(7) if row else 0, 0))
-            self.quick_buttons.append((btn, key))
-        media = ttk.Frame(quick)
-        media.grid(row=1, column=3, sticky="nsew", padx=(p(7), 0), pady=(p(7), 0))
-        media.rowconfigure(0, weight=1)
-        self.media_buttons = []
-        def media_images(symbol, color, center=False):
-            size = p(28 if center else 22)
-            regular = icon(self, symbol, size, color, SOFT)
-            hover = icon(self, symbol, size, "#1948bd" if center else BLUE, "#dbe8ff")
-            disabled = icon(self, symbol, size, "#96a4b7", "#f1f4f8")
-            return regular, "disabled", disabled, "active", hover
-
-        self.playback_icons = {
-            True: media_images("pause", BLUE, True),
-            False: media_images("play", BLUE, True),
-            None: media_images("play", "#6a81a3", True),
-        }
+        self.quick_area = ttk.Frame(self.summary)
+        self.quick_area.grid(row=2, column=0, sticky="nsew")
+        self.quick_area.columnconfigure(0, weight=1)
+        self.quick_compact = False
         self.media_playing = None
-        for col, (action, images) in enumerate((("上一首", media_images("previous", SLATE)),
-                                                ("播放/暂停", self.playback_icons[None]),
-                                                ("下一首", media_images("next", SLATE)))):
-            media.columnconfigure(col, weight=1, uniform="media")
-            btn = self.make_button(media, "", lambda name=action: self.phone_action(name), style="Tool.TButton")
-            btn.configure(image=images, cursor="hand2", padding=0)
-            btn.grid(row=0, column=col, sticky="nsew")
-            self.media_buttons.append(btn)
-            self.quick_buttons.append((btn, None))
+        self.quick_actions = {
+            "apps": ("app_window", "应用投屏", lambda: app_projection.picker(self), None),
+            "files": ("folder", "手机文件", self.open_file_browser, "file_browser"),
+            "install": ("install", "安装 APK", self.install_apk, "apk_install"),
+            "info": ("info", "设备信息", self.load_device_info, "device_info"),
+            "back": ("back", "返回", lambda: self.send_keyevent(4), None),
+            "home": ("home", "主页", lambda: self.send_keyevent(3), None),
+            "tasks": ("tasks", "多任务", lambda: self.send_keyevent(187), None),
+            "media": ("play", "媒体播放", None, None),
+            "crop": ("crop", "局部投屏", self.open_crop, None),
+            "mini": ("mini", "迷你窗", self.toggle_mini, None),
+            "camera": ("video_camera", "手机相机", lambda: phone_camera.open_camera(self), None),
+            "performance": ("graph", "性能监测", self.open_performance, None),
+            "keyboard": ("keyboard", "键盘输入", self.open_keyboard, None),
+            "send": ("send", "发送文件", self.send_files, "file_transfer"),
+            "photos": ("photos", "图片互传", lambda: self.open_file_browser(images=True), "file_browser"),
+            "screenshot": ("camera", "截图编辑", self.capture_screenshot, "screenshot"),
+            "batch": ("mosaic", "批量截图", self.batch_screenshot, "screenshot"),
+            "shell": ("terminal", "ADB Shell", self.open_shell, None),
+            "louder": ("louder", "音量加", lambda: self.send_keyevent(24), None),
+            "quieter": ("quieter", "音量减", lambda: self.send_keyevent(25), None),
+            "off": ("panel", "手机息屏", lambda: self.set_device_screen(False), None),
+            "on": ("phone", "手机亮屏", lambda: self.set_device_screen(True), None),
+            "settings": ("tools", "手机设置", lambda: self.phone_action("手机设置"), None),
+            "record": ("record", "录制设置", self.open_recording_settings, None),
+        }
+        self.quick_rows = quick_layout(self.config_data.get("quick_rows"), self.quick_actions)
+        self.render_quick()
         compact = None
 
         def resize(event):
@@ -371,11 +371,180 @@ class Desktop:
             actions.pack_configure(pady=(p(8 if compact else 17), 0))
             segment.pack_configure(pady=p(6) if compact else (p(10), p(12)))
             details.grid_configure(pady=(p(3), p(8 if compact else 14)))
-            for btn, _ in self.quick_buttons[:4]:
-                btn.configure(compound="left" if compact else "top")
+            self.quick_compact = compact
+            for btn in self.quick_top:
+                btn.configure(compound="left" if compact and len(self.quick_rows[0]) < QUICK_LIMIT else "top")
         self.bind("<Configure>", resize, add=True)
         self.setup_pointer_buttons(self)
         self.update_selection()
+
+    def render_quick(self):
+        p = self.px
+        for widget in self.quick_area.winfo_children():
+            widget.destroy()
+        self.quick_buttons, self.quick_top, self.media_buttons = [], [], []
+        for row, items in enumerate(self.quick_rows):
+            self.quick_area.rowconfigure(row, weight=(1 if row else 2) if items else 0)
+            if not items:
+                continue
+            parent = ttk.Frame(self.quick_area)
+            gap = p(7) if row and self.quick_rows[0] else 0
+            parent.grid(row=row, column=0, sticky="nsew", pady=(gap, 0))
+            parent.rowconfigure(0, weight=1)
+            dense = len(items) == QUICK_LIMIT
+            for col, name in enumerate(items):
+                parent.columnconfigure(col, weight=1, uniform="quick")
+                if name == "media":
+                    widget = self.media_group(parent, dense)
+                else:
+                    glyph, label, callback, key = self.quick_actions[name]
+                    style = "Compact.Tool.TButton" if dense else "Tool.TButton"
+                    widget = self.make_button(parent, label, callback, action_key=key, style=style)
+                    size = p((16 if dense else 18) if row else (19 if dense else 23))
+                    images = (icon(self, glyph, size, SLATE if row else BLUE, SOFT),
+                              "disabled", icon(self, glyph, size, "#8392a6", "#f1f4f8"),
+                              "active", icon(self, glyph, size, BLUE, "#dbe8ff"))
+                    horizontal = row or (self.quick_compact and not dense)
+                    widget.configure(image=images, compound="left" if horizontal else "top",
+                                     cursor="hand2", padding=(p(1 if dense else 4), p(4)))
+                    if not row:
+                        self.quick_top.append(widget)
+                    self.quick_buttons.append((widget, key))
+                widget.grid(row=0, column=col, sticky="nsew", padx=(p(6) if col else 0, 0))
+                for button in ([widget] if name != "media" else self.media_buttons):
+                    button.bind("<Button-3>", lambda e, r=row, c=col: self.quick_menu(e.widget, r, c))
+
+    def media_group(self, parent, dense):
+        p = self.px
+        media = ttk.Frame(parent)
+        media.rowconfigure(0, weight=1)
+        def media_images(symbol, color, center=False):
+            size = p((20 if center else 16) if dense else (28 if center else 22))
+            regular = icon(self, symbol, size, color, SOFT)
+            hover = icon(self, symbol, size, "#1948bd" if center else BLUE, "#dbe8ff")
+            disabled = icon(self, symbol, size, "#96a4b7", "#f1f4f8")
+            return regular, "disabled", disabled, "active", hover
+
+        self.playback_icons = {
+            True: media_images("pause", BLUE, True),
+            False: media_images("play", BLUE, True),
+            None: media_images("play", "#6a81a3", True),
+        }
+        for col, (action, images) in enumerate((("上一首", media_images("previous", SLATE)),
+                                                ("播放/暂停", self.playback_icons[self.media_playing]),
+                                                ("下一首", media_images("next", SLATE)))):
+            media.columnconfigure(col, weight=1, uniform="media")
+            btn = self.make_button(media, "", lambda name=action: self.phone_action(name), style="Tool.TButton")
+            btn.configure(image=images, cursor="hand2", padding=0)
+            btn.grid(row=0, column=col, sticky="nsew")
+            self.media_buttons.append(btn)
+            self.quick_buttons.append((btn, None))
+        return media
+
+    def replace_quick(self, row, col, name):
+        rows = [items.copy() for items in self.quick_rows]
+        target = rows[row]
+        if name is None:
+            if col >= len(target) or sum(map(len, rows)) == 1:
+                return
+            target.pop(col)
+        else:
+            previous = target[col] if col < len(target) else None
+            if previous == name:
+                return
+            for items in rows:
+                if name in items:
+                    if previous:
+                        items[items.index(name)] = previous
+                    else:
+                        items.remove(name)
+                    break
+            if previous:
+                target[col] = name
+            else:
+                target.append(name)
+        self.save_quick(rows)
+
+    def save_quick(self, rows):
+        self.quick_rows = quick_layout(rows, self.quick_actions)
+        self.config_data["quick_rows"] = self.quick_rows
+        self.save_config()
+        self.render_quick()
+        self.setup_pointer_buttons(self.quick_area)
+        self.update_actions()
+        self.schedule_media()
+        settings = self.dialogs.get("设置")
+        if settings is not None:
+            settings.refresh_quick()
+
+    def quick_menu(self, button, row, col):
+        owner = button.winfo_toplevel()
+        if hasattr(owner, "_quick_menu"):
+            owner._quick_menu.destroy()
+        owner._quick_menu = menu = tk.Menu(owner, tearoff=False)
+        items = self.quick_rows[row]
+        current = items[col] if col < len(items) else None
+        for title, names in [
+                ("投屏与设备", ("apps", "crop", "mini", "camera", "performance", "info")),
+                ("文件与应用", ("files", "photos", "send", "install", "shell")),
+                ("手机控制", ("back", "home", "tasks", "keyboard", "on", "off", "settings")),
+                ("媒体与截图", ("media", "louder", "quieter", "screenshot", "batch", "record"))]:
+            group = tk.Menu(menu, tearoff=False)
+            menu.add_cascade(label=title, menu=group)
+            for name in names:
+                glyph, label, _, _ = self.quick_actions[name]
+                hint = ""
+                if name == current:
+                    hint = "已选"
+                elif any(name in line for line in self.quick_rows):
+                    hint = "交换" if current else "移动"
+                group.add_command(label="  " + label, image=icon(self, glyph, self.px(17)), compound="left",
+                                  state="disabled" if name == current else "normal",
+                                  accelerator=hint,
+                                  command=lambda n=name: self.replace_quick(row, col, n))
+        if current:
+            menu.add_separator()
+            if col:
+                menu.add_command(label="左移", command=lambda: self.replace_quick(row, col, items[col-1]))
+            if col+1 < len(items):
+                menu.add_command(label="右移", command=lambda: self.replace_quick(row, col, items[col+1]))
+            menu.add_command(label="移除图标", state="normal" if sum(map(len, self.quick_rows)) > 1 else "disabled",
+                             command=lambda: self.replace_quick(row, col, None))
+        try:
+            menu.tk_popup(button.winfo_rootx(), button.winfo_rooty()+button.winfo_height())
+        finally:
+            menu.grab_release()
+
+    def quick_settings(self, panel):
+        p = self.px
+        slots = []
+        for row, title in enumerate(("第一排", "第二排")):
+            ttk.Label(panel, text=title, style="Sub.TLabel").pack(anchor="w", pady=(0, p(5)))
+            strip = ttk.Frame(panel)
+            strip.pack(fill="x", pady=(0, p(13)))
+            for col in range(QUICK_LIMIT):
+                strip.columnconfigure(col, weight=1, uniform="slots")
+                button = ttk.Button(strip, cursor="hand2", compound="top", padding=(p(1), p(7)))
+                button.configure(command=lambda b=button, r=row, c=col: self.quick_menu(b, r, c))
+                button.grid(row=0, column=col, sticky="nsew", padx=(p(5) if col else 0, 0))
+                slots.append((row, col, button))
+
+        def refresh():
+            for row, col, button in slots:
+                items = self.quick_rows[row]
+                if col < len(items):
+                    glyph, label, _, _ = self.quick_actions[items[col]]
+                    button.configure(text=label, image=icon(self, glyph, p(21), BLUE, SOFT),
+                                     style="Compact.Tool.TButton")
+                else:
+                    button.configure(text="添加", image=icon(self, "plus", p(21)), style="TButton")
+
+        panel.winfo_toplevel().refresh_quick = refresh
+        refresh()
+        ttk.Label(panel, text="点击图标可替换、移动或移除。选择已用功能可交换位置。",
+                  style="Sub.TLabel", wraplength=p(360)).pack(anchor="w")
+        self.make_button(panel, "恢复默认布局", lambda: self.save_quick([list(row) for row in QUICK_DEFAULTS]),
+                         style="Soft.TButton").pack(anchor="w", pady=(p(10), 0))
 
     def setup_pointer_buttons(self, parent):
         # Keep Tab traversal and keyboard focus rings. A mouse press only needs
@@ -400,7 +569,8 @@ class Desktop:
     def set_media_icon(self, playing):
         if playing is not self.media_playing:
             self.media_playing = playing
-            self.media_buttons[1].configure(image=self.playback_icons[playing])
+            if self.media_buttons:
+                self.media_buttons[1].configure(image=self.playback_icons[playing])
 
     def sync_scroll(self, first, last):
         if float(first) <= 0 and float(last) >= 1:
@@ -612,6 +782,8 @@ class Desktop:
         ttk.Label(inputs, text="鼠标无法操作手机时，可切换到 HID 兼容模式。", style="Sub.TLabel").pack(
             anchor="w", pady=(p(6), 0))
 
+        quick, _ = page("主页图标", "grid", "主页快捷操作", "自动保存 · 每排最多 5 个，媒体播放占 1 个")
+        self.quick_settings(quick)
         windows, _ = page("窗口与快捷键", "mini", "投屏窗口", "F4 开关即时生效")
         Switch(windows, "F4 最小化和恢复投屏", self.f4_enabled, self.projection_keys.configure).pack(anchor="w")
         ttk.Label(windows, textvariable=self.f4_note, style="Sub.TLabel", wraplength=p(370)).pack(

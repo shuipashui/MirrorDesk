@@ -4,6 +4,7 @@ from ctypes import wintypes as wt
 import os
 import threading
 import time
+from uuid import UUID
 
 
 if os.name == "nt":
@@ -69,6 +70,36 @@ if os.name == "nt":
     user.ShowWindow.argtypes = [wt.HWND, ct.c_int]
     for fn in (user.IsWindowVisible, user.IsIconic, user.SetForegroundWindow):
         fn.argtypes = [wt.HWND]
+
+
+def set_taskbar_group(window, app_id):
+    """Set PKEY_AppUserModel_ID on the Tk wrapper only. None releases it."""
+    if os.name != "nt":
+        return
+    hwnd = user.GetAncestor(window.winfo_id(), 2)
+    if not hwnd:
+        raise ct.WinError()
+
+    class PropVariant(ct.Structure):
+        _fields_ = [("vt", wt.WORD), ("reserved", wt.WORD * 3),
+                    ("text", wt.LPWSTR), ("padding", ct.c_void_p)]
+
+    iid = UUID("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99").bytes_le  # IPropertyStore
+    key = UUID("9f4c2855-9f79-4b39-a8d0-e1d42de1d5f3").bytes_le + (5).to_bytes(4, "little")
+    store = ct.c_void_p()
+    get_store = ct.OleDLL("shell32").SHGetPropertyStoreForWindow
+    get_store.argtypes = [wt.HWND, ct.c_void_p, ct.POINTER(ct.c_void_p)]
+    get_store(hwnd, iid, ct.byref(store))
+    table = ct.cast(store, ct.POINTER(ct.POINTER(ct.c_void_p))).contents
+    release = ct.WINFUNCTYPE(wt.ULONG, ct.c_void_p)(table[2])
+    try:
+        set_value = ct.WINFUNCTYPE(ct.HRESULT, ct.c_void_p, ct.c_void_p, ct.POINTER(PropVariant))(table[6])
+        value = PropVariant()
+        if app_id is not None:
+            value.vt, value.text = 31, app_id  # VT_LPWSTR, otherwise VT_EMPTY
+        set_value(store, key, ct.byref(value))
+    finally:
+        release(store)
 
 
 def enable_dpi():

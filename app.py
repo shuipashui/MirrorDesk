@@ -2417,7 +2417,7 @@ class MirrorDesk(Desktop, tk.Tk):
         if self.media_timer is not None:
             self.after_cancel(self.media_timer)
             self.media_timer = None
-        if self.media_serial and not self.closing and self.winfo_viewable():
+        if self.media_buttons and self.media_serial and not self.closing and self.winfo_viewable():
             self.media_timer = self.after(delay, self.query_media)
 
     def query_media(self):
@@ -3105,7 +3105,8 @@ class MirrorDesk(Desktop, tk.Tk):
             win.attributes("-topmost", True)
             win.lift()
             win.focus_force()
-            win.after(250, lambda: win.attributes("-topmost", False))
+            # Keep the callback on the root. The dialog may close before it fires.
+            self.after(250, lambda: win.winfo_exists() and win.attributes("-topmost", False))
         return hwnd if bounds else None
 
     def open_crop(self):
