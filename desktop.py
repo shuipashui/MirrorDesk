@@ -4,7 +4,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import ttk
 from symbols import icon
-from sidebar import Sidebar
+from sidebar import Sidebars
 import app_projection
 import phone_camera
 
@@ -162,7 +162,7 @@ class Desktop:
         p = self.px
         self.configure(bg=SOFT)
         self.sidebar_enabled = tk.BooleanVar(value=True)
-        self.sidebar = Sidebar(self)
+        self.sidebar = Sidebars(self)
         self.usb_watch = tk.BooleanVar(value=True)
         self.audio = tk.BooleanVar(value=False)
         self.screen_off = tk.BooleanVar()
@@ -866,6 +866,9 @@ class Desktop:
             menu.add_command(label=f"   {text}      ", image=icon(self, symbol, p(20)),
                              compound="left", command=lambda fn=command: run(fn))
         menu.add_separator()
+        menu.show_bar = tk.BooleanVar(master=menu, value=serial not in self.sidebar.hidden)
+        menu.add_checkbutton(label="   此设备的投屏侧栏", variable=menu.show_bar,
+                             command=lambda: run(lambda: self.sidebar.set_enabled(serial, menu.show_bar.get())))
         controls = tk.Menu(menu, tearoff=False, font=(FONT, 10))
         menu.mouse_choice = tk.StringVar(master=menu, value=self.device_mouse(serial))
         for value, label in [("default", "跟随全局设置"), ("sdk", "系统 API"),
@@ -918,7 +921,11 @@ class Desktop:
         ready = bool(d and d.state == "device")
         mirror = bool(d and self.running(self.processes, d.serial))
         record = bool(d and self.running(self.recordings, d.serial))
-        self.sidebar.sync(ready and mirror)
+        enabled = not ready or d.serial not in self.sidebar.hidden
+        if self.sidebar_enabled.get() != enabled:
+            self.sidebar_enabled.set(enabled)
+        self.sidebar_switch.state(["!disabled" if ready else "disabled"])
+        self.sidebar.sync()
         if mirror and not self.restore_action.winfo_manager():
             self.restore_action.pack(side="right", before=self.device_title, padx=self.px(6))
         elif not mirror:

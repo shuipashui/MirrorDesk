@@ -338,6 +338,7 @@ class WebView:
             row.insertBefore(article, doc.getElementById("sample"))
         self.bar.pack_configure(side=side)
         self.side = side
+        self.update_arrow()
         self.resize(self.window.winfo_width(), self.window.winfo_height())
         self.style_side()
         if remember:
@@ -369,6 +370,7 @@ class WebView:
         self.window.configure(bg=color)
         self.bar.configure(bg=color)
         self.tab_color = "#" + "".join(f"{round(.87*v + .13*(255 if dark else 0)):02x}" for v in (r, g, b))
+        self.arrow.configure(bg=color, fg=ink, activebackground=self.tab_color, activeforeground=ink)
         self.tabs.configure(bg=self.tab_color)
         self.side_label.configure(bg=self.tab_color, fg=ink)
         self.style_side()
@@ -417,6 +419,10 @@ class WebView:
         bar.pack(side="right", fill="y")
         bar.grid_propagate(False)
         self.bar_columns = self.article_size = None
+        self.folded = False
+        self.arrow = tk.Button(bar, bd=0, highlightthickness=0, padx=0, pady=0, cursor="hand2",
+                               font=("Segoe UI", 14, "bold"), command=self.toggle_toolbar)
+        self.update_arrow()
         bar.bind("<Configure>", lambda event: self.layout_toolbar(event.height))
         for i, (symbol, caption, _) in enumerate(app.sidebar.actions):
             if symbol == "full":
@@ -443,21 +449,41 @@ class WebView:
         self.layout_toolbar(self.app.px(500))
         self.sync_record_button()
 
+    def update_arrow(self):
+        self.arrow.configure(text="›" if self.folded == (self.side == "left") else "‹")
+
+    def toggle_toolbar(self):
+        self.folded = not self.folded
+        self.update_arrow()
+        self.bar_columns = None
+        self.layout_toolbar(self.bar.winfo_height())
+
     def layout_toolbar(self, height):
         # Split into two columns before the bottom actions lose their hit area.
         p = self.app.px
         count = len(self.toolbar_buttons)
-        columns = 2 if height < p(28 * count + 8) else 1
+        if self.folded:
+            if self.bar_columns != 0:
+                self.bar_columns = 0
+                for button in self.toolbar_buttons:
+                    button.grid_remove()
+                self.bar.configure(width=p(22))
+                self.arrow.grid_remove()
+                self.arrow.place(x=0, rely=.5, relwidth=1, height=p(52), anchor="w")
+            return
+        columns = 2 if height < p(28 * count + 36) else 1
         if columns == self.bar_columns:
             return
         self.bar_columns = columns
         self.bar.configure(width=p(44 if columns == 1 else 72), pady=p(4))
+        self.arrow.place_forget()
+        self.arrow.grid(row=0, column=0, columnspan=columns, sticky="ew")
         rows = (count + columns - 1) // columns
         for col in range(2):
             self.bar.columnconfigure(col, weight=int(col < columns))
         for i, button in enumerate(self.toolbar_buttons):
-            self.bar.rowconfigure(i, weight=int(i < rows), uniform="action" if i < rows else "")
-            button.grid(row=i % rows, column=i // rows, sticky="nsew")
+            self.bar.rowconfigure(i + 1, weight=int(i < rows), uniform="action" if i < rows else "")
+            button.grid(row=1 + i % rows, column=i // rows, sticky="nsew")
 
     def power_down(self, event):
         self.power_started = time.monotonic()

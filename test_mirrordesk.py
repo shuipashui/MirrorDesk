@@ -173,13 +173,13 @@ class DesktopTests(unittest.TestCase):
             key.assert_called_once_with(video, 187)
 
     def test_long_power_press_does_not_toggle_again_on_release(self):
-        bar = self.ui.sidebar
+        bar = sidebar.Sidebar(self.ui, self.phone.serial, Mock())
         index = next(i for i, action in enumerate(bar.actions) if action[0] == "power")
         event = Mock(num=1)
         event.widget.winfo_pointerxy.return_value = (20, 20)
         event.widget.winfo_containing.return_value = event.widget
         with patch.object(bar.app, "after") as timer, patch.object(bar.app, "power_key") as power, \
-             patch.object(bar, "invoke") as action, patch.object(bar, "target", Mock()):
+             patch.object(bar, "invoke") as action, patch.object(bar, "target", bar.process), patch.object(bar, "select_target", return_value=True):
             bar.press(index, event)
             timer.call_args.args[1]()
             bar.release(index, event)
@@ -187,7 +187,7 @@ class DesktopTests(unittest.TestCase):
             action.assert_not_called()
 
     def test_sidebar_release_requires_matching_press(self):
-        bar = self.ui.sidebar
+        bar = sidebar.Sidebar(self.ui, self.phone.serial, Mock())
         event = Mock(x=1, y=1, num=1)
         event.widget.winfo_width.return_value = 32
         event.widget.winfo_height.return_value = 39
@@ -1186,7 +1186,7 @@ class DesktopTests(unittest.TestCase):
             w.update_actions()
             self.assertFalse(w.restore_action.winfo_manager())
             self.assertEqual(layout(), before)
-            self.assertIsNone(w.sidebar.timer)
+            self.assertFalse(w.sidebar.bars)
 
     def test_file_browser_navigation_and_search(self):
         w = self.ui
@@ -1486,6 +1486,15 @@ class DesktopTests(unittest.TestCase):
                     available = page.page.html.winfo_width()
                     self.assertGreaterEqual(available-page.pane.winfo_width(), min(w.px(320), int(.48*available))-2)
                     self.assertEqual(page.split, .72)
+                    page.arrow.invoke()
+                    w.update()
+                    self.assertTrue(page.arrow.winfo_ismapped())
+                    self.assertFalse(any(b.winfo_ismapped() for b in page.toolbar_buttons))
+                    self.assertTrue(page.slot.winfo_ismapped())
+                    page.arrow.invoke()
+                    w.update()
+                    self.assertEqual(page.bar_columns, columns)
+                    self.assertTrue(all(b.winfo_ismapped() for b in page.toolbar_buttons))
                 video.mount.assert_called_once()
             finally:
                 page.destroy()
@@ -1650,19 +1659,79 @@ class DesktopTests(unittest.TestCase):
             self.assertEqual(user.SetWindowPos.call_args.args[:2], (20, -1))
             user.SetForegroundWindow.assert_not_called()
 
+    def test_multiple_sidebars_independent_switches_and_targets(self):
+        w = self.ui
+        a, b = self.phone.serial, self.wifi.serial
+        videos = {key: Mock() for key in (a, b)}
+        for proc in videos.values():
+            proc.poll.return_value = None
+        w.show_devices([self.phone, self.wifi], 0)
+        bounds = ((100, 0, 500, 800), (0, 0, 1800, 900))
+        with patch.dict(w.processes, videos), patch.dict(w.config_data), patch.object(
+                app.mirror_window, "sidebar_bounds", return_value=bounds), patch.object(
+                app.mirror_window, "phone_key", return_value=True) as send:
+            try:
+                w.update_actions()
+                w.update()
+                first, second = w.sidebar.bars[a], w.sidebar.bars[b]
+                self.assertIsNot(first.window, second.window)
+                self.assertTrue(first.window.winfo_ismapped() and second.window.winfo_ismapped())
+                with patch.object(w, "save_config"):
+                    first.arrow.event_generate("<ButtonRelease-1>", x=3, y=3)
+                    w.update_idletasks()
+                    self.assertEqual(sidebar.Sidebars(w).collapsed, {a})
+                    self.assertTrue(first.arrow.winfo_ismapped())
+                    self.assertFalse(first.buttons[0].winfo_ismapped())
+                    self.assertTrue(second.buttons[0].winfo_ismapped())
+                    self.assertEqual(first.window.winfo_width(), w.px(20))
+                    self.assertEqual(first.arrow.cget("text"), "‹")
+                    first.arrow.event_generate("<ButtonRelease-1>", x=3, y=3)
+                    w.update_idletasks()
+                    self.assertTrue(first.buttons[0].winfo_ismapped())
+                    self.assertEqual(first.arrow.cget("text"), "›")
+                    self.assertFalse(w.sidebar.collapsed)
+                second.invoke(0)
+                send.assert_called_once_with(videos[b], 4)
+                self.assertEqual(w.option_serial, b)
+                w.sidebar_switch.invoke()
+                self.assertEqual(w.sidebar.bars, {a: first})
+                self.assertIsNone(second.window)
+                self.assertEqual(sidebar.Sidebars(w).hidden, {b})
+                w.tree.selection_set(a)
+                w.update_selection()
+                self.assertTrue(w.sidebar_enabled.get())
+                w.tree.selection_set(b)
+                w.update_selection()
+                self.assertFalse(w.sidebar_enabled.get())
+                w.sidebar_switch.invoke()
+                self.assertIs(w.sidebar.bars[a], first)
+                self.assertEqual(w.sidebar.hidden, set())
+                first.invoke(1)
+                send.assert_called_with(videos[a], 3)
+                w.processes[a] = Mock()
+                w.processes[a].poll.return_value = None
+                first.invoke(1)
+                self.assertEqual(send.call_count, 2)
+                w.update_actions()
+                self.assertIsNone(first.window)
+                self.assertIsNot(first, w.sidebar.bars[a])
+            finally:
+                w.sidebar.close()
+                w.sidebar.hidden.clear()
+
     def test_sidebar_lifecycle_and_hover(self):
         w = self.ui
         self.assertTrue(w.sidebar_enabled.get())
-        self.assertIsNone(w.sidebar.timer)
+        self.assertFalse(w.sidebar.bars)
         w.show_devices([self.phone, self.wifi], 0)
         p = Mock()
         p.poll.return_value = None
         w.processes[self.phone.serial] = p
-        bar = w.sidebar
         bounds = ((100, 0, 500, 800), (0, 0, 1200, 900))
         try:
             with patch.object(app.mirror_window, "sidebar_bounds", return_value=bounds) as get_bounds:
                 w.update_actions()
+                bar = w.sidebar.bars[self.phone.serial]
                 timer = bar.timer
                 self.assertIsNotNone(timer)
                 w.update_actions()
@@ -1706,7 +1775,9 @@ class DesktopTests(unittest.TestCase):
                     bar.invoke(0)
                     w.tree.selection_set(self.wifi.serial)
                     bar.invoke(0)
-                    send.assert_called_once_with(4)
+                    self.assertEqual(send.call_count, 2)
+                    send.assert_called_with(4)
+                    self.assertEqual(w.selected_device_silent(), self.phone)
         finally:
             w.sidebar_switch.invoke()
             w.processes.clear()
