@@ -24,3 +24,7 @@ python direct_input/build_server.py $B
 python direct_input/build_server.py $B --touch
 python -m unittest discover
 ```
+
+## 投屏分享
+
+`build_client.py` 把 `share.inc` 编入 scrcpy 主事件循环。仅在用户打开分享管理页后，`desktop_share.py` 才为该投屏进程创建命名共享内存。按请求读取解码后的 I420 帧，长边最多 1280 像素。前 4096 字节包含视频参数和控制队列。授权后的触控和导航通过原投屏的控制通道发送，本机输入会清除当前控制授权。管理页仅监听 IPv4 回环地址，使用随机端口和会话令牌。

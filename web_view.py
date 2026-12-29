@@ -427,6 +427,8 @@ class WebView:
         for i, (symbol, caption, _) in enumerate(app.sidebar.actions):
             if symbol == "full":
                 continue
+            if symbol == "share":
+                caption = "打开或停止远程分享"
             if symbol == "panel":
                 caption = "息屏 / 亮屏"
             if symbol == "power":

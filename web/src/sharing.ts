@@ -5,13 +5,28 @@ import type { ScrcpyState } from "./components/Scrcpy/scrcpy-state";
 import { framePoint } from "./components/Scrcpy/display";
 import { createLink, token, type Link } from "./shareLink";
 
+type Controller = NonNullable<NonNullable<ScrcpyState["scrcpy"]>["controller"]>;
+export type ShareSource = Pick<
+  ScrcpyState,
+  | "width"
+  | "height"
+  | "rotation"
+  | "region"
+  | "running"
+  | "shareFrame"
+  | "stopShare"
+> & {
+  scrcpy?: { controller?: Pick<Controller, "injectTouch" | "injectKeyCode"> };
+  decoder?: { snapshot(): Promise<Blob | null> };
+};
+
 export const keys = [
   ["返回", AndroidKeyCode.AndroidBack],
   ["回桌面", AndroidKeyCode.AndroidHome],
   ["最近任务", AndroidKeyCode.AndroidAppSwitch],
 ] as const;
 
-export function areaOf(state: ScrcpyState) {
+export function areaOf(state: ShareSource) {
   const [x, y, w, h] = state.region ?? [0, 0, state.width, state.height];
   return {
     x,
@@ -39,7 +54,7 @@ export function remotePoint(a: Area, u: number, v: number) {
 }
 // Only a single held finger and three navigation keys. Never dispatch through group control.
 export function createRemoteInput(
-  state: ScrcpyState,
+  state: ShareSource,
   area: Area,
   failed: () => void,
 ) {
@@ -84,6 +99,7 @@ export function createRemoteInput(
       const item = keys.find((k) => k[0] === m.key);
       if (
         !item ||
+        !!state.region ||
         held ||
         area.w !== area.width ||
         area.h !== area.height ||
@@ -121,7 +137,7 @@ export function createRemoteInput(
   return { grant, handle, release };
 }
 
-export function createSharing(state: ScrcpyState) {
+export function createSharing(state: ShareSource, baseUrl?: string) {
   const phase = ref<
     | "idle"
     | "preparing"
@@ -142,7 +158,7 @@ export function createSharing(state: ScrcpyState) {
     code = "",
     area: Area;
   let input: ReturnType<typeof createRemoteInput>;
-  let client: ScrcpyState["scrcpy"];
+  let client: ShareSource["scrcpy"];
   let refreshStatic: number;
   let requestPicture: () => void, requestVideo: () => void;
   function valid() {
@@ -230,7 +246,8 @@ export function createSharing(state: ScrcpyState) {
       period = Date.now();
     const current = createLink(true, lan, {
       invite(hash) {
-        url.value = location.origin + location.pathname + "?share=2" + hash;
+        url.value =
+          (baseUrl || location.origin + location.pathname) + "?share=2" + hash;
         phase.value = "invited";
       },
       reply() {},

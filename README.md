@@ -1,13 +1,13 @@
 # MirrorDesk
 
-用电脑键鼠操作安卓手机。桌面版和网页版都支持多设备投屏、局部投屏、截图编辑和录屏。
+用电脑键鼠操作安卓手机。桌面版和网页版都支持多设备投屏、局部投屏、截图编辑、录屏和远程分享。
 
 | 版本 | [下载 Windows 便携版 ↓](https://github.com/shuipashui/MirrorDesk/releases/latest/download/MirrorDesk-win64.zip) | [打开网页版 ↗](https://shuipashui.github.io/MirrorDesk/) |
 | --- | --- | --- |
 | 运行环境 | Windows 10 / 11 x64，解压即用 | 电脑端 Chrome / Edge，无需安装客户端 |
 | 连接方式 | USB 或 Wi-Fi | 仅 USB |
 | 投屏与控制 | 独立窗口、单个应用投屏、迷你悬浮窗 | 多屏并排、设备分组与群控、键位映射 |
-| 特色功能 | 声音转发、摄像头投屏、手机文件管理 | 远程观看与控制、可视化脚本、多机截图对比 |
+| 特色功能 | 声音转发、摄像头投屏、手机文件管理 | 可视化脚本、多机截图对比 |
 | 详细说明 | [桌面版指南](portable.txt) · [版本记录](https://github.com/shuipashui/MirrorDesk/releases) | [网页版指南](web/README.md) |
 
 **首次用 USB 连接**　打开手机「开发者选项 → USB 调试」，用数据线连接电脑。手机弹出授权提示时，确认电脑可信再允许。
@@ -16,6 +16,8 @@
 
 1. 完整解压 [`MirrorDesk-win64.zip`](https://github.com/shuipashui/MirrorDesk/releases/latest/download/MirrorDesk-win64.zip)，打开 `MirrorDesk` 文件夹，双击 `MirrorDesk.exe`。
 2. 通过 USB 连接手机，双击设备开始投屏。
+
+**远程分享**　在投屏侧栏或设备的「⋯」菜单点「远程分享」，在浏览器创建邀请。核对配对码后允许观看，控制需单独同意。
 
 **Wi-Fi 投屏**（Android 11 及以上）　手机和电脑连接同一网络，点「无线连接 → 扫码配对」，用手机的「无线调试」扫码。
 

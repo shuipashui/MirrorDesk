@@ -34,6 +34,21 @@ def prepare_sources():
     app = Path("client")
     shutil.copytree("scrcpy-4.1/app/src", app / "src", dirs_exist_ok=True)
     src = app / "src"
+    # The wrapper stops the local bridge on every exit path.
+    bridge = (ROOT / "direct_input/share.inc").read_text(encoding="utf-8")
+    replace_once(src / "scrcpy.c", "static enum scrcpy_exit_code\nevent_loop(struct scrcpy *s, bool has_screen) {\n    SDL_Event event;\n    while (SDL_WaitEvent(&event)) {",
+                 bridge + """
+static enum scrcpy_exit_code
+event_loop(struct scrcpy *s, bool has_screen, struct md_bridge *bridge,
+           const char *name) {
+    SDL_Event event;
+    while (md_wait(s, &event, bridge, name)) {""")
+    replace_once(src / "scrcpy.c", "    ret = event_loop(s, options->window);", """
+    struct md_bridge bridge = {0};
+    const char *md_name = options->window && options->video_playback && controller
+                        ? getenv("MIRRORDESK_CHANNEL") : NULL;
+    ret = event_loop(s, options->window, &bridge, md_name);
+    md_close(&bridge, controller);""")
     replace_once(src / "controller.c", "static int\nrun_controller(void *data) {", '''
 // Modified by MirrorDesk. Combine adjacent IME commits for a single UI frame.
 // Never reorder text across a mouse click, editing key, or explicit paste.

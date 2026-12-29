@@ -1131,6 +1131,12 @@ class DesktopTests(unittest.TestCase):
         with patch.object(tk.Menu, "tk_popup"), patch.object(phone_camera, "open_camera") as camera:
             w.device_menu(self.wifi.serial)
             self.assertEqual(w._device_menu.entrycget(2, "label").strip(), "摄像头投屏")
+            with patch("desktop_share.toggle") as share:
+                w.tree.selection_set(self.phone.serial)
+                self.assertEqual(w._device_menu.entrycget(3, "label").strip(), "远程分享")
+                w._device_menu.invoke(3)
+                share.assert_called_once_with(w)
+                self.assertEqual(w.selected_device_silent().serial, self.wifi.serial)
             w.tree.selection_set(self.phone.serial)
             w._device_menu.invoke(2)
             camera.assert_called_once_with(w)
@@ -1507,7 +1513,8 @@ class DesktopTests(unittest.TestCase):
             page = web_view.WebView(w, Mock(), 123, Mock())
             try:
                 embedded.return_value.mount.assert_called_once_with(page.slot)
-                self.assertEqual(len(page.toolbar_buttons), 13)
+                self.assertEqual(len(page.toolbar_buttons), 14)
+                self.assertIn("share", [btn.symbol for btn in page.toolbar_buttons])
                 self.assertNotIn("full", [btn.symbol for btn in page.toolbar_buttons])
                 with patch.object(w, "save_config") as save:
                     page.set_color("#181a1e")

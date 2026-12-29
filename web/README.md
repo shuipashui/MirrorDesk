@@ -41,3 +41,7 @@
 本目录改编自 PandaScrcpy，沿用上游 LICENSE 文件所附的 Apache-2.0。修改说明见 [NOTICE](public/NOTICE.txt)。手势、时间线和性能工具为独立实现，未使用 PANDAPERF 加强版代码。随附的 scrcpy-server-v3.3.3 来自 Genymobile，SHA-256 为 `7e70323ba7f259649dd4acce97ac4fefbae8102b2c6d91e2e7be613fd5354be0`。
 
 HID 版单独按需加载。要重新生成它，使用 [scrcpy v3.3.3 源码](https://github.com/Genymobile/scrcpy/tree/v3.3.3)，从仓库根目录运行 `python direct_input/build_server.py <工具目录> --web <scrcpy-3.3.3源码目录>`。Windows 工具目录应包含 `jdk-21*/bin`、`sdk-platform/android-36` 和 `sdk-tools/android-16`（Build Tools 36）。普通网页构建直接使用仓库内的组件。
+
+## 桌面分享管理页
+
+桌面版使用同一套分享面板、配对和授权逻辑。在 `web` 目录执行 `npm ci` 和 `npm run build:share` 可更新 `tools/share`，再按根目录说明打包。普通 Windows 打包使用已提交的静态资源。访客链接指向 GitHub Pages，部署到其他域名时同步修改 `src/views/DesktopHost.vue` 的地址。

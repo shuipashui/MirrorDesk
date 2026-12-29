@@ -5,6 +5,7 @@ import {
   existsSync,
   copyFileSync,
 } from "node:fs";
+const out = process.argv[2] || "dist";
 const lock = JSON.parse(readFileSync("package-lock.json"));
 const texts = new Map();
 for (const [dir, meta] of Object.entries(lock.packages)) {
@@ -22,10 +23,11 @@ for (const [dir, meta] of Object.entries(lock.packages)) {
   ]);
 }
 writeFileSync(
-  "dist/third-party.txt",
+  out + "/third-party.txt",
   [...texts]
     .map(([body, names]) => names.join(", ") + "\n" + body)
-    .join("\n\n"),
+    .join("\n\n")
+    .replace(/[ \t]+$/gm, ""),
 );
-copyFileSync("LICENSE", "dist/LICENSE.txt");
-writeFileSync("dist/.nojekyll", "");
+copyFileSync("LICENSE", out + "/LICENSE.txt");
+if (out === "dist") writeFileSync("dist/.nojekyll", "");

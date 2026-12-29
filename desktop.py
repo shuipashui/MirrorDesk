@@ -7,6 +7,7 @@ from symbols import icon
 from sidebar import Sidebars
 import app_projection
 import phone_camera
+import desktop_share
 
 
 INK = "#13243d"
@@ -856,6 +857,8 @@ class Desktop:
 
         for symbol, text, command in [
                 ("video_camera", "摄像头投屏", lambda: phone_camera.open_camera(self)),
+                ("share", "停止远程分享" if desktop_share.active(self.processes.get(serial)) else "远程分享",
+                 lambda: desktop_share.toggle(self)),
                 ("app_window", "应用投屏", lambda: app_projection.picker(self)),
                 ("graph", "性能监测", self.open_performance),
                 ("folder", "图片互传", lambda: self.open_file_browser(images=True)),

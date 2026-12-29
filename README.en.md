@@ -1,13 +1,13 @@
 # MirrorDesk
 
-Control Android phones with your mouse and keyboard. Both versions support multiple devices, region mirroring, screenshot editing and screen recording. The interface is in Simplified Chinese.
+Control Android phones with your mouse and keyboard. Both versions support multiple devices, region mirroring, screenshot editing, recording and remote sharing. The interface is in Simplified Chinese.
 
 | Version | [Download for Windows ↓](https://github.com/shuipashui/MirrorDesk/releases/latest/download/MirrorDesk-win64.zip) | [Open in browser ↗](https://shuipashui.github.io/MirrorDesk/) |
 | --- | --- | --- |
 | Requirements | Windows 10 or 11 x64, portable ZIP | Desktop Chrome or Edge, no app to install |
 | Connection | USB or Wi-Fi | USB only |
 | Controls | Separate windows, single-app mirroring, floating mini window | Tiled screens, device groups, synchronized controls, key mapping |
-| Highlights | Audio forwarding, phone camera, file manager | Remote viewing and control, visual scripts, screenshot comparison |
+| Highlights | Audio forwarding, phone camera, file manager | Visual scripts, screenshot comparison |
 | Guides in Chinese | [Desktop guide](portable.txt) · [Releases](https://github.com/shuipashui/MirrorDesk/releases) | [Web guide](web/README.md) |
 
 **First USB connection** — Enable USB debugging in Android developer options and connect a USB data cable. Approve the prompt on your phone only if you trust the computer.
@@ -16,6 +16,8 @@ Control Android phones with your mouse and keyboard. Both versions support multi
 
 1. Extract the entire [`MirrorDesk-win64.zip`](https://github.com/shuipashui/MirrorDesk/releases/latest/download/MirrorDesk-win64.zip) archive, open the `MirrorDesk` folder and double-click `MirrorDesk.exe`.
 2. Connect your phone over USB and double-click the device to start mirroring.
+
+**Remote sharing** — Choose **远程分享** in the sidebar or the device menu. Create an invitation in your browser, verify the guest’s pairing code and approve viewing. Control requires separate approval.
 
 **Wi-Fi** — On Android 11 or later, connect both devices to the same network. Choose **无线连接 → 扫码配对** and scan the QR code using Wireless debugging on your phone.
 

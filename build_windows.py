@@ -77,6 +77,7 @@ def build():
         # Preserve scrcpy's relative paths. Avoid duplicating its DLLs in the
         # Python library directory, where they can interfere with other imports.
         shutil.copytree(ROOT / TOOLS, package / "_internal" / TOOLS)
+        shutil.copytree(ROOT / "tools/share", package / "_internal/tools/share")
         copy_licenses(package)
         for filename in ("LICENSE.txt", "LICENSE_PYTHON.txt"):
             license_file = Path(sys.base_prefix) / filename

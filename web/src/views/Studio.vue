@@ -635,7 +635,17 @@ function series(i) {
       v-else-if="tab === '自动化'"
       @run="dialog.close()"
     />
-    <SharePanel v-else-if="tab === '远程分享'" />
+    <SharePanel
+      v-else-if="tab === '远程分享'"
+      :state="state"
+      :sharing="sharing"
+      :busy="
+        !!mode ||
+        automation.running.value ||
+        automation.recorder.recording.value
+      "
+      @start="group.stop('开始分享时已停止群控')"
+    />
     <TransferPanel v-else-if="tab === '文件'" />
     <section v-else-if="tab === '手势'">
       <h2>手势录制</h2>

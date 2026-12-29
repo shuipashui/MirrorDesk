@@ -1,10 +1,16 @@
 <script setup lang="ts">
 import { ref, watch } from "vue";
-import { useSession } from "../session";
-import { useWorkbench } from "../workbench";
-const { sharing, state, studio, automation } = useSession();
+import type { createSharing } from "../sharing";
+import type { ScrcpyState } from "../components/Scrcpy/scrcpy-state";
+const props = defineProps<{
+  state: Pick<ScrcpyState, "region">;
+  sharing: ReturnType<typeof createSharing>;
+  busy?: boolean;
+}>();
+const { sharing, state } = props;
+const emit = defineEmits(["start"]);
 const { phase, url, local, error, remaining } = sharing;
-const { group } = useWorkbench();
+
 const lan = ref(false),
   qr = ref(""),
   pin = ref(""),
@@ -32,11 +38,7 @@ watch(
 );
 function start() {
   error.value = "";
-  if (
-    studio.mode.value ||
-    automation.running.value ||
-    automation.recorder.recording.value
-  ) {
+  if (props.busy) {
     error.value = "请先停止录制或自动化操作";
     return;
   }
@@ -58,7 +60,7 @@ function start() {
       credential: password.value,
     };
   }
-  group.stop("开始分享时已停止群控");
+  emit("start");
   pin.value = reply.value = password.value = "";
   sharing.start(lan.value, turn);
 }
@@ -75,7 +77,19 @@ async function copyLink() {
 <template>
   <section class="share">
     <div class="heading">
-      <v-icon size="22">mdi-cast</v-icon>
+      <svg
+        width="22"
+        height="22"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        aria-hidden="true"
+      >
+        <path
+          d="M3 10V4h18v15h-8M2 13a8 8 0 0 1 8 8M2 17a4 4 0 0 1 4 4M2 21h1"
+        />
+      </svg>
       <h2>远程分享</h2>
       <span>{{ state.region ? "仅当前选区" : "整台手机画面" }}</span>
     </div>
@@ -213,7 +227,7 @@ async function copyLink() {
     <p v-if="error" class="err" role="alert">{{ error }}</p>
     <p class="foot">
       每次分享最长 30
-      分钟。请隐藏敏感通知，对方可自行截图或录屏。更改选区、旋转、隐藏设备或断开投屏会结束分享。
+      分钟。请隐藏敏感通知，对方可自行截图或录屏。更改选区、旋转画面或断开投屏会结束分享。
     </p>
   </section>
 </template>

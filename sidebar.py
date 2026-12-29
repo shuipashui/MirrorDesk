@@ -4,6 +4,7 @@ import tkinter as tk
 from tkinter import font
 
 import mirror_window
+import desktop_share
 from symbols import icon
 
 
@@ -50,6 +51,7 @@ class Sidebars:
             ("panel", "手机息屏", lambda: app.set_device_screen(app.screen_off.get())),
             ("crop", "局部投屏", app.open_crop),
             ("mini", "迷你窗", app.toggle_mini),
+            ("share", "远程分享", lambda: desktop_share.toggle(app)),
             ("full", "恢复完整界面", lambda: app.restore_full_view(app.processes[app.option_serial])),
         ]
 
@@ -190,7 +192,7 @@ class Sidebar:
                               cursor="hand2", font=("Segoe UI", 15, "bold"))
         self.arrow.bind("<ButtonRelease-1>", self.toggle_fold)
         self.label_font = font.Font(root=win, family="Microsoft YaHei UI", size=10)
-        labels = [label for _, label, _ in self.actions[:-1]] + ["截图编辑", "停止录制", "手机亮屏"]
+        labels = [label for _, label, _ in self.actions[:-1]] + ["截图编辑", "停止录制", "手机亮屏", "停止分享"]
         # Tk also inserts padx between the image and text in compound labels.
         self.extra_width = max(self.label_font.measure(label) for label in labels) + self.app.px(7)
         for i, (symbol, _, _) in enumerate(self.actions):
@@ -279,7 +281,8 @@ class Sidebar:
         x = max(work[0], min(x, work[2]-width-extra))
         recording = self.app.running(self.app.recordings, self.serial)
         off = self.app.panel_off.get(self.serial, False)
-        state = x, y, row, inside, flip, off, recording, cropped, folded, on_left
+        sharing = desktop_share.active(self.process)
+        state = x, y, sharing, row, inside, flip, off, recording, cropped, folded, on_left
         if self.last == state and win.winfo_ismapped():
             return
         self.last = state
@@ -293,6 +296,8 @@ class Sidebar:
             if folded or i >= count:
                 self.buttons[i].place_forget()
                 continue
+            if symbol == "share" and sharing:
+                caption = "停止分享"
             if symbol == "panel" and off:
                 caption = "手机亮屏"
             btn = self.buttons[i]
@@ -303,7 +308,7 @@ class Sidebar:
             if symbol == "camera":
                 caption = "截图编辑"
             hover = inside and i*row <= my-y-tab < (i+1)*row and x <= mx < x+width+extra
-            dim = icon(self.app, "stop", p(ICON_SIZE), "#ffacb4", IDLE) if symbol == "record" and recording else btn.dim
+            dim = icon(self.app, "stop", p(ICON_SIZE), "#ffacb4", IDLE) if (symbol == "record" and recording) or (symbol == "share" and sharing) else btn.dim
             btn.configure(image=btn.icons[int(hover)] if inside else dim,
                           bg=(HOVER if hover else BASE) if inside else IDLE, text=caption if inside else "",
                           compound="right" if flip else "left",

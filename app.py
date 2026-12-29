@@ -11,6 +11,7 @@ import socket
 import ipaddress
 import posixpath
 from desktop import Desktop, Switch, FONT, BLUE, AUDIO_MODES
+import desktop_share
 import mirror_window
 import app_projection
 import wireless_qr
@@ -1823,6 +1824,7 @@ class MirrorDesk(Desktop, tk.Tk):
     def stop_mirror(self):
         device = self.selected_device()
         if device and device.serial in self.processes:
+            desktop_share.stop(self.processes[device.serial])
             self.remember_video(device.serial, self.processes[device.serial])
             self.stopping.add(self.processes[device.serial])
             mirror_window.close_video(self.processes[device.serial])
@@ -1841,6 +1843,7 @@ class MirrorDesk(Desktop, tk.Tk):
                 mirror_window.close_video(process)
                 stopped += 1
         for serial, process in list(self.processes.items()):
+            desktop_share.stop(process)
             self.stop_audio(serial)
             if process.poll() is None:
                 self.remember_video(serial, process)
@@ -2205,6 +2208,9 @@ class MirrorDesk(Desktop, tk.Tk):
             startup.wShowWindow = subprocess.SW_HIDE
         env = os.environ.copy()
         env["ADB"] = self.adb
+        env.pop("MIRRORDESK_CHANNEL", None)
+        if kind == "投屏" and command[0] == str(self.direct_client()) and "--no-control" not in command:
+            env["MIRRORDESK_CHANNEL"] = desktop_share.channel()
         if kind == "声音" and self.config_data.get("audio_mode") == "winmm":
             env["SDL_AUDIO_DRIVER"] = "winmm"
         touch = kind == "投屏" and self.device_mouse(serial) == "touch"
@@ -2220,6 +2226,7 @@ class MirrorDesk(Desktop, tk.Tk):
                                    stdin=subprocess.DEVNULL, text=False, creationflags=flags,
                                    startupinfo=startup, env=env)
         process.hid_touch = touch
+        process.share_channel = env.get("MIRRORDESK_CHANNEL")
         threading.Thread(target=self.read_process_output, args=(process, serial, kind), daemon=True).start()
         return process
 
@@ -2244,6 +2251,7 @@ class MirrorDesk(Desktop, tk.Tk):
                     self.recording_errors.setdefault(serial, []).append(line)
         process.stdout.close()
         code = process.wait()
+        desktop_share.stop(process)
         if code not in (0, None):
             self.log(f"scrcpy[{serial}][{kind}] 已退出，返回码={code}")
         verified = None
@@ -3829,6 +3837,8 @@ class MirrorDesk(Desktop, tk.Tk):
             self.bell()
             return
         self.closing = True
+        for process in self.processes.values():
+            desktop_share.stop(process)
         if getattr(self, "camera_session", None):
             self.camera_session.cancel()
         self.remember_keyboard()
@@ -4097,6 +4107,7 @@ if __name__ == "__main__":
         # Exercise lazy imports inside the portable build without starting ADB.
         from tkinterweb import HtmlFrame
         import phone_camera
+        desktop_share.check_assets()
         code = wireless_qr.qr_pixels(*wireless_qr.credentials()).convert("RGB")
         sample = shot_editor.decode(shot_editor.encode(code))
         shot_editor.apply_edit(sample, ("画笔", [(0, 0), (2, 2)], "#ff0000", 1))
