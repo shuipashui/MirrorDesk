@@ -5,6 +5,8 @@
 - `scrcpy-direct.exe` 在电脑选字模式下处理 SDL 已提交的文字，把非 ASCII 文字送到手机剪贴板并请求粘贴。候选框跟随最近的点击位置。在手机选字模式下，停用 Windows 文字组合，交给手机的实体键盘输入法处理。原版客户端继续用于音频、录制和普通按键模式。
 - `scrcpy-server-ime` 仅用于电脑选字。客户端合并 16 毫秒内相邻的中文提交，遇到鼠标、编辑键或显式粘贴就结束合并。Android 端 Controller.java 等待粘贴按键处理完，再为异步读取剪贴板的应用预留 90 毫秒。只延后下一次剪贴板写入。程序不安装常驻输入法。
 
+- `scrcpy-server-touch` 仅用于主屏的「HID 触控」。Windows 端沿用绝对坐标，Android 端通过 scrcpy 的 PositionMapper 处理缩放和裁剪，再由 MirrorTouch 转为自然方向的单指 HID 触控。滚轮转换为短滑动，导航、音量和电源使用 HID 消费控制键。相对 HID 鼠标和系统 API 模式不加载此组件。
+
 ## Windows x64 构建
 
 下文用 `B` 表示单独的构建目录。将官方 [v4.1 源码 ZIP](https://github.com/Genymobile/scrcpy/archive/refs/tags/v4.1.zip) 解压到该目录，得到 `B/scrcpy-4.1`。保留项目中随附的原始 DLL。编译输出会写到项目的 `tools/scrcpy/scrcpy-win64-v4.1`。
@@ -19,5 +21,6 @@ python -m pip install pefile
 python -m pip install --target "$B\compiler" ziglang==0.14.1
 python direct_input/build_client.py $B
 python direct_input/build_server.py $B
+python direct_input/build_server.py $B --touch
 python -m unittest discover
 ```

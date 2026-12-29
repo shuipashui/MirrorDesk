@@ -869,6 +869,7 @@ class Desktop:
         controls = tk.Menu(menu, tearoff=False, font=(FONT, 10))
         menu.mouse_choice = tk.StringVar(master=menu, value=self.device_mouse(serial))
         for value, label in [("default", "跟随全局设置"), ("sdk", "系统 API"),
+                             ("touch", "HID 触控（光标自由进出）"),
                              ("uhid", "HID 鼠标（左 Alt 释放）")]:
             controls.add_radiobutton(label=label, variable=menu.mouse_choice, value=value,
                                      command=lambda v=value: run(lambda: self.set_device_mouse(serial, v)))

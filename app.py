@@ -1223,7 +1223,7 @@ class MirrorDesk(Desktop, tk.Tk):
     def device_mouse(self, serial):
         modes = self.config_data.get("device_mouse")
         value = modes.get(serial) if isinstance(modes, dict) else None
-        return value if value in ("sdk", "uhid") else "default"
+        return value if value in ("sdk", "uhid", "touch") else "default"
 
     def set_device_mouse(self, serial, mode):
         if not isinstance(self.config_data.get("device_mouse"), dict):
@@ -1234,7 +1234,7 @@ class MirrorDesk(Desktop, tk.Tk):
         else:
             modes[serial] = mode
         self.save_config()
-        tip = " · 左 Alt 释放鼠标" if mode == "uhid" else ""
+        tip = {"uhid": " · 左 Alt 释放鼠标", "touch": " · 光标可自由进出"}.get(mode, "")
         self.status.configure(text="此设备的鼠标设置将在下次投屏时生效" + tip)
 
     def build_command(self, device, recording=None):
@@ -1245,6 +1245,10 @@ class MirrorDesk(Desktop, tk.Tk):
             mode = self.keyboard_mode.get()
             keyboard = "uhid" if mode == "phone" else "sdk"
             mouse = self.device_mouse(device.serial)
+            if mouse == "touch":
+                # Send absolute frame coordinates. Only the dedicated Android
+                # server converts these into HID contacts instead of SDK taps.
+                mouse = "sdk"
             if mouse == "default":
                 mouse = "uhid" if self.control_mode.get().startswith("HID") else "sdk"
             if mode in ("pc", "phone") and self.direct_client().is_file():
@@ -1734,7 +1738,7 @@ class MirrorDesk(Desktop, tk.Tk):
     @staticmethod
     def input_check_result(code, output):
         if "INJECT_EVENTS" in output:
-            return "系统拒绝模拟输入。小米设备请开启「USB 调试（安全设置）」并重启手机，或在设备菜单选择 HID 鼠标后重新投屏。"
+            return "系统拒绝模拟输入。请在「此设备的鼠标」选择 HID 触控后重新投屏；已使用 HID 触控时可忽略此提示。"
         if code or output.strip():
             return "无法确认输入权限，请查看运行日志"
         return "系统未拒绝测试按键，请在投屏窗口验证点击"
@@ -2203,12 +2207,19 @@ class MirrorDesk(Desktop, tk.Tk):
         env["ADB"] = self.adb
         if kind == "声音" and self.config_data.get("audio_mode") == "winmm":
             env["SDL_AUDIO_DRIVER"] = "winmm"
-        if command[0] == str(self.direct_client()) and "--prefer-text" in command:
+        touch = kind == "投屏" and self.device_mouse(serial) == "touch"
+        if touch:
+            server = self.direct_client().with_name("scrcpy-server-touch")
+            if not server.is_file():
+                raise FileNotFoundError("缺少 HID 触控组件，请完整解压便携包")
+            env["SCRCPY_SERVER_PATH"] = str(server)
+        elif command[0] == str(self.direct_client()) and "--prefer-text" in command:
             # Use the synchronous paste handler only with our desktop IME client.
             env["SCRCPY_SERVER_PATH"] = str(self.direct_client().with_name("scrcpy-server-ime"))
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    stdin=subprocess.DEVNULL, text=False, creationflags=flags,
                                    startupinfo=startup, env=env)
+        process.hid_touch = touch
         threading.Thread(target=self.read_process_output, args=(process, serial, kind), daemon=True).start()
         return process
 
@@ -2544,6 +2555,10 @@ class MirrorDesk(Desktop, tk.Tk):
                 self.wake_phone(serial, video)
                 return
             self.request_panel(serial, video, False)
+        if getattr(video, "hid_touch", False) is True:
+            if not mirror_window.hid_power(video, long):
+                self.status.configure(text="无法发送电源键，请检查投屏窗口")
+            return
         args = ["shell", "input", "keyevent"]
         if long:
             args.append("--longpress")

@@ -461,10 +461,12 @@ def set_fullscreen(process, enabled):
     return _shortcut(hwnd, [0x7A])
 
 
-def _shortcut(hwnd, keys):
+def _shortcut(hwnd, keys, hold=0):
     """Deliver a complete shortcut to this video window only, including releases."""
     ok = True
     for release, sequence in ((False, keys), (True, reversed(keys))):
+        if release and hold:
+            time.sleep(hold)
         for key in sequence:
             data = 1 | (user.MapVirtualKeyW(key, 0) << 16)
             if key in (35, 36, 37, 38, 39, 40, 46):
@@ -474,6 +476,17 @@ def _shortcut(hwnd, keys):
             if not user.PostMessageW(hwnd, 0x101 if release else 0x100, key, data):
                 ok = False
     return ok
+
+
+def hid_power(process, long=False):
+    """Use scrcpy MOD+P on the same channel as the navigation controls."""
+    hwnd = find_window(process)
+    if not hwnd:
+        return False
+    if not long:
+        return _shortcut(hwnd, [0x12, ord("P")])
+    threading.Thread(target=_shortcut, args=(hwnd, [0x12, ord("P")], 0.85), daemon=True).start()
+    return True
 
 
 def phone_key(process, keycode):

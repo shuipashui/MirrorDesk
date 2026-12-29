@@ -1745,6 +1745,41 @@ class DesktopTests(unittest.TestCase):
             w.set_device_mouse(self.phone.serial, "default")
             self.assertIn("--mouse=sdk", w.build_command(self.phone))
 
+    def test_touch_server_only_used_for_selected_physical_video(self):
+        w = self.ui
+        with patch.dict(w.config_data, {"device_mouse": {"abc": "touch"}}), \
+                patch.dict(app.os.environ), patch("app.subprocess.Popen") as popen, \
+                patch("app.threading.Thread"):
+            app.os.environ.pop("SCRCPY_SERVER_PATH", None)
+            cmd = w.build_command(self.phone)
+            self.assertIn("--mouse=sdk", cmd)
+            self.assertIn("--no-mouse-hover", cmd)
+            self.assertIn("--keyboard=uhid", cmd)
+            p = w.launch_scrcpy(cmd, "abc")
+            self.assertIs(p.hid_touch, True)
+            server = Path(popen.call_args.kwargs["env"]["SCRCPY_SERVER_PATH"])
+            self.assertEqual(server.name, "scrcpy-server-touch")
+            self.assertTrue(server.is_file())
+            for serial, kind in [(self.wifi.serial, "投屏"), ("abc", "应用投屏"), ("abc", "声音")]:
+                p = w.launch_scrcpy(cmd, serial, kind)
+                self.assertIs(p.hid_touch, False)
+                self.assertNotIn("SCRCPY_SERVER_PATH", popen.call_args.kwargs["env"])
+
+    def test_hid_touch_sidebar_power_is_session_scoped(self):
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        video = Mock(hid_touch=True)
+        video.poll.return_value = None
+        with patch.dict(w.processes, abc=video), patch.object(w, "run_device_command") as adb, \
+                patch.object(app.mirror_window, "hid_power") as power:
+            w.power_key(expected=Mock())
+            power.assert_not_called()
+            w.power_key()
+            power.assert_called_once_with(video, False)
+            w.power_key(long=True)
+            power.assert_called_with(video, True)
+            adb.assert_not_called()
+
     def test_hid_no_hover_exclusion(self):
         w = self.ui
         original = w.control_mode.get()

@@ -1,4 +1,4 @@
-"""Rebuild the optional scrcpy 4.1 server with ordered clipboard pastes."""
+"""Rebuild the scrcpy 4.1 IME server or the --touch physical-display variant."""
 from pathlib import Path
 import shutil
 import sys
@@ -6,6 +6,9 @@ import tempfile
 import subprocess
 
 target = Path(__file__).resolve().parents[1] / "tools/scrcpy/scrcpy-win64-v4.1/scrcpy-server-ime"
+touch = "--touch" in sys.argv[2:]
+if touch:
+    target = target.with_name("scrcpy-server-touch")
 work = Path(sys.argv[1]).resolve()
 jdk = next(work.glob("jdk-21*/bin"))
 tools = work / "sdk-tools/android-16"
@@ -20,6 +23,44 @@ with tempfile.TemporaryDirectory(dir=work) as tmp:
     package = src / "com/genymobile/scrcpy"
     controller = package / "control/Controller.java"
     initial = controller.read_text(encoding="utf-8")
+    if touch:
+        shutil.copyfile(Path(__file__).with_name("MirrorTouch.java"), package / "control/MirrorTouch.java")
+        def patch(before, after):
+            global initial
+            if initial.count(before) != 1:
+                raise ValueError("Unexpected scrcpy control source: " + before)
+            initial = initial.replace(before, after)
+
+        patch("private UhidManager uhidManager;", """private UhidManager uhidManager;
+    // Modified by MirrorDesk. Only the dedicated physical-display server uses HID touch.
+    private MirrorTouch mirrorTouch;""")
+        patch("// on start, power on the device", """if (camera || displayId != 0) throw new IOException("HID touch requires display 0");
+        mirrorTouch = new MirrorTouch(getUhidManager());
+        // on start, power on the device""")
+        patch("Device.pressReleaseKeycode(KeyEvent.KEYCODE_POWER, displayId, Device.INJECT_MODE_ASYNC);",
+              """SystemClock.sleep(300);
+            if (!Device.isScreenOn(0)) {
+                mirrorTouch.key(KeyEvent.KEYCODE_POWER, KeyEvent.ACTION_DOWN);
+                mirrorTouch.key(KeyEvent.KEYCODE_POWER, KeyEvent.ACTION_UP);
+            }""")
+        patch("int type = msg.getType();", """int type = msg.getType();
+        if (type == ControlMessage.TYPE_INJECT_TOUCH_EVENT || type == ControlMessage.TYPE_INJECT_SCROLL_EVENT) {
+            Pair<Point, Integer> pair = getEventPointAndDisplayId(msg.getPosition());
+            Point point = pair == null ? null : pair.first;
+            if (type == ControlMessage.TYPE_INJECT_TOUCH_EVENT) {
+                mirrorTouch.touch(msg.getAction(), msg.getPointerId(), point);
+            } else {
+                mirrorTouch.scroll(point, msg.getHScroll(), msg.getVScroll());
+            }
+            return true;
+        }
+        if (type == ControlMessage.TYPE_INJECT_KEYCODE && mirrorTouch.key(msg.getKeycode(), msg.getAction())) {
+            return true;
+        }
+        if (type == ControlMessage.TYPE_BACK_OR_SCREEN_ON) {
+            mirrorTouch.key(KeyEvent.KEYCODE_BACK, msg.getAction());
+            return true;
+        }""")
     old = "pressReleaseKeycode(KeyEvent.KEYCODE_PASTE, Device.INJECT_MODE_ASYNC);"
     if initial.count(old) != 1:
         raise ValueError("Expected scrcpy 4.1 Controller.java")
@@ -33,9 +74,10 @@ with tempfile.TemporaryDirectory(dir=work) as tmp:
         if (remaining > 0) {
             SystemClock.sleep(remaining);
         }""")
+    paste = "mirrorTouch.paste();" if touch else "pressReleaseKeycode(KeyEvent.KEYCODE_PASTE, Device.INJECT_MODE_WAIT_FOR_FINISH);"
     controller.write_text(initial.replace(old,
         "// MirrorDesk: finish this paste before the next commit overwrites the clipboard.\n"
-        "            pressReleaseKeycode(KeyEvent.KEYCODE_PASTE, Device.INJECT_MODE_WAIT_FOR_FINISH);\n"
+        f"            {paste}\n"
         "            nextClipboardWrite = SystemClock.uptimeMillis() + 90;"),
         encoding="utf-8")
     (package / "BuildConfig.java").write_text('''package com.genymobile.scrcpy;
