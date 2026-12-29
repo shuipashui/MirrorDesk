@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onUnmounted, computed } from "vue";
+import { nextTick, ref, onUnmounted, computed } from "vue";
 import { preferPictures } from "../shareFrames";
 import {
   createLink,
@@ -11,6 +11,18 @@ import {
 import logo from "../assets/logo.svg";
 let hash = location.hash;
 history.replaceState(null, "", location.pathname + location.search);
+const player = ref<HTMLElement>();
+const expanded = ref(false);
+function fullChanged() {
+  expanded.value = !!document.fullscreenElement;
+}
+async function fullscreen() {
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen();
+    else await player.value.requestFullscreen();
+  } catch {}
+}
+const supportsFull = !!document.fullscreenEnabled;
 const picture = ref<HTMLCanvasElement>(),
   compatible = ref(preferPictures(navigator.userAgent)),
   canSwitch = ref(false),
@@ -72,7 +84,8 @@ function changeDisplay(images: boolean) {
   resetTransport();
   compatible.value = images && canSwitch.value;
   if (compatible.value) {
-    video.value.pause();
+    video.value?.pause();
+    if (video.value) video.value.srcObject = null;
     nextPicture();
     poll = window.setInterval(nextPicture, 110);
     deadline = window.setTimeout(() => {
@@ -145,6 +158,8 @@ function end(reason = "本次分享已结束") {
   link?.close();
   videoStream?.getTracks().forEach((t) => t.stop());
   if (video.value) video.value.srcObject = null;
+  if (document.fullscreenElement)
+    void document.exitFullscreen().catch(() => {});
   mode.value = "ended";
   note.value = reason;
   hash = response.value = code.value = lease.value = "";
@@ -201,10 +216,6 @@ function start() {
         return;
       }
       videoStream = new MediaStream([track]);
-      video.value.muted = true;
-      video.value.defaultMuted = true;
-      video.value.playsInline = true;
-      video.value.srcObject = videoStream;
       if (!compatible.value) void play();
       track.onended = fallback;
     },
@@ -214,11 +225,20 @@ function start() {
   hash = "";
 }
 async function play() {
+  const cycle = epoch;
   try {
-    await video.value?.play();
+    await nextTick();
+    const el = video.value;
+    if (!el || !videoStream || compatible.value || mode.value !== "watch")
+      return;
+    el.muted = true;
+    el.defaultMuted = true;
+    el.playsInline = true;
+    if (el.srcObject !== videoStream) el.srcObject = videoStream;
+    await el.play();
     videoReady();
   } catch {
-    if (!compatible.value) {
+    if (cycle === epoch && !compatible.value) {
       if (canSwitch.value) fallback();
       else pause.value = true;
     }
@@ -290,10 +310,12 @@ function hidden() {
     else if (videoStream) void play();
   }
 }
+document.addEventListener("fullscreenchange", fullChanged);
 window.addEventListener("pagehide", leave);
 window.addEventListener("blur", release);
 document.addEventListener("visibilitychange", hidden);
 onUnmounted(() => {
+  document.removeEventListener("fullscreenchange", fullChanged);
   window.removeEventListener("pagehide", leave);
   window.removeEventListener("blur", release);
   document.removeEventListener("visibilitychange", hidden);
@@ -301,7 +323,7 @@ onUnmounted(() => {
 });
 </script>
 <template>
-  <main :class="{ live: mode === 'watch' }">
+  <main ref="player" :class="{ live: mode === 'watch' }">
     <header>
       <img :src="logo" width="25" height="25" alt="" /><b>MirrorDesk</b>
       <small>{{ mode === "watch" ? stateText : "远程分享" }}</small>
@@ -311,6 +333,13 @@ onUnmounted(() => {
         @click="changeDisplay(!compatible)"
       >
         {{ compatible ? "切换视频" : "兼容画面" }}
+      </button>
+      <button
+        v-if="mode === 'watch' && supportsFull"
+        class="switch"
+        @click="fullscreen"
+      >
+        {{ expanded ? "还原" : "全屏" }}
       </button>
       <button class="end" v-if="mode !== 'ended'" @click="leave">退出</button>
     </header>
@@ -361,7 +390,7 @@ onUnmounted(() => {
         <a href="./">打开 MirrorDesk</a>
       </template>
     </section>
-    <div v-show="mode === 'watch'" class="screen">
+    <div v-if="mode === 'watch'" class="screen">
       <div
         class="display"
         :class="{ interactive: lease }"
@@ -373,7 +402,7 @@ onUnmounted(() => {
         @contextmenu.prevent
       >
         <video
-          v-show="!compatible"
+          v-if="!compatible"
           @playing="videoReady"
           @loadeddata="videoReady"
           @error="fallback"
@@ -385,7 +414,7 @@ onUnmounted(() => {
           disablepictureinpicture
           disableremoteplayback
         ></video>
-        <canvas v-show="compatible && ready" ref="picture"></canvas>
+        <canvas v-else ref="picture"></canvas>
       </div>
       <span v-if="delayed" class="preparing" role="status"
         >{{
@@ -420,8 +449,12 @@ onUnmounted(() => {
 </template>
 <style scoped>
 main {
-  height: 100vh;
-  height: 100dvh;
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
+  padding-top: env(safe-area-inset-top);
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   background: #f3f8f6;
@@ -434,8 +467,10 @@ header,
 footer {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 10px 14px;
+  flex-shrink: 0;
+  gap: 8px;
+  padding: 10px max(14px, env(safe-area-inset-right)) 10px
+    max(14px, env(safe-area-inset-left));
   background: #fff;
 }
 header b {
@@ -495,7 +530,8 @@ a {
   color: #a83930;
 }
 .screen {
-  flex: 1;
+  flex: 1 1 0;
+  overflow: hidden;
   min-height: 0;
   background: #111b1e;
   position: relative;
@@ -503,7 +539,8 @@ a {
 .preparing {
   color: white;
   position: absolute;
-  top: 48%;
+  top: 50%;
+  transform: translateY(-50%);
   text-align: center;
   left: 0;
   right: 0;
@@ -525,7 +562,7 @@ button:disabled {
   padding: 6px 8px;
   font-size: 12px;
 }
-@media (max-width: 360px) {
+@media (max-width: 500px) {
   header b {
     display: none;
   }
@@ -533,6 +570,9 @@ button:disabled {
 .display,
 video,
 canvas {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
   display: block;
   width: 100%;
   height: 100%;
@@ -557,11 +597,30 @@ footer {
 @media (max-width: 420px), (max-height: 500px) {
   header,
   footer {
-    padding: 5px 8px;
+    padding: 5px max(8px, env(safe-area-inset-right)) 5px
+      max(8px, env(safe-area-inset-left));
+    gap: 5px;
+  }
+  footer {
+    padding-bottom: max(5px, env(safe-area-inset-bottom));
   }
   button {
-    padding: 9px;
+    padding: 8px;
     font-size: 13px;
+  }
+}
+@media (max-width: 360px) {
+  .live header img {
+    display: none;
+  }
+  .live header {
+    gap: 3px;
+  }
+  .live .switch,
+  .live .end,
+  .live header small {
+    padding: 6px;
+    font-size: 12px;
   }
 }
 </style>
