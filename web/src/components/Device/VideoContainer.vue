@@ -108,6 +108,7 @@ const handlePointerDown = (e: PointerEvent) => {
     if (!touchPipelineReady() || !isPointInCanvas(e.clientX, e.clientY)) return;
 
     if(automation.running.value){automation.stop();return;}
+    if(session.sharing.phase.value==="control") session.sharing.deny();
     videoContainer.value?.focus({ preventScroll: true });
     e.preventDefault();
     e.stopPropagation();

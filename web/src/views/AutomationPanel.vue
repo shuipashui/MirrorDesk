@@ -11,7 +11,7 @@ import {
 } from "../automation";
 import { useSession } from "../session";
 import { useWorkbench } from "../workbench";
-const { state, studio, automation, phone } = useSession();
+const { state, studio, automation, phone, sharing } = useSession();
 const { enabled, bindings, scripts, warning, running } = automation;
 const { group, sessions } = useWorkbench();
 const emit = defineEmits(["run"]);
@@ -38,6 +38,10 @@ function setMode(keys: boolean) {
   warning.value = "";
 }
 function record() {
+  if (sharing.phase.value !== "idle") {
+    warning.value = "请先停止远程分享";
+    return;
+  }
   if (running.value || studio.mode.value) {
     warning.value = "请先停止手势录制或回放";
     return;
@@ -245,6 +249,10 @@ function remove() {
   load();
 }
 function run() {
+  if (sharing.phase.value !== "idle") {
+    warning.value = "请先停止远程分享";
+    return;
+  }
   if (!state.running || state.region || studio.mode.value || running.value) {
     warning.value = "请还原完整投屏并停止其他录制或回放";
     return;

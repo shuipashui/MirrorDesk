@@ -66,6 +66,8 @@ export function createGroup() {
       return "请等待所选手机投屏就绪";
     if (members.some((s) => s.automation?.recorder?.recording.value))
       return "请先完成操作录制";
+    if (members.some((s) => s.sharing && s.sharing.phase.value !== "idle"))
+      return "请先停止所选手机的远程分享";
     if (members.some((s) => s.state.region))
       return "请先还原所选手机的局部投屏";
     if (

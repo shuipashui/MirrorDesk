@@ -109,7 +109,12 @@ async function failure(reason: string) {
   mountedVideo.value = true;
 }
 const dragOver = ref(false);
-const { transfer, automation } = props.session;
+const { transfer, automation, sharing } = props.session;
+const { phase } = sharing;
+watch(phase, (v, old) => {
+  if (v === "idle" && old !== "idle" && sharing.error.value)
+    tip.value = sharing.error.value;
+});
 const { recording, last } = automation.recorder;
 watch(recording, (active) => {
   if (active) manager.value = false;
@@ -204,6 +209,27 @@ const name =
         <v-icon size="18">mdi-close</v-icon>
       </button>
     </header>
+    <div class="record-strip" v-if="phase !== 'idle'">
+      <button @click="studio.showSharing()">
+        <v-icon size="15">mdi-cast</v-icon>
+        {{
+          phase === "control"
+            ? "访客控制中"
+            : phase === "view"
+              ? "分享中 · 仅观看"
+              : phase === "request"
+                ? "访客申请控制"
+                : phase === "confirm"
+                  ? "核对配对码"
+                  : "等待访客"
+        }}
+        · 管理
+      </button>
+      <button v-if="phase === 'control'" @click="sharing.deny">收回控制</button>
+      <button class="finish" style="margin-left: auto" @click="sharing.stop()">
+        停止分享
+      </button>
+    </div>
     <div class="record-strip" v-if="recording">
       <span role="status"
         >● 录制中 · {{ automation.draft.value.length }} 步

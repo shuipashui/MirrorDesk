@@ -55,6 +55,8 @@ export class ScrcpyState {
     private _rotation = 0;
     onAspect?: (ratio:number) => void;
     onVideoReady?: () => void;
+    shareFrame?: (frame:VideoFrame)=>void;
+    stopShare?: ()=>void;
     // 解码器和视频相关
     decoder: WebCodecsVideoDecoder | undefined = undefined;
     videoCodec: 'h264' | 'h265' = DEFAULT_VIDEO_CODEC;
@@ -281,6 +283,7 @@ export class ScrcpyState {
 
     // 清理方法
     dispose(): void {
+        this.stopShare?.();
         this.connecting = false;
         // 否则一些数据包可能仍会到达解码器
         this.decoder?.dispose();
@@ -342,7 +345,13 @@ export class ScrcpyState {
         const { renderer, element } = this.createVideoFrameRenderer();
         this.decoder = new WebCodecsVideoDecoder({
             codec: ScrcpyVideoCodecId.H264,
-            renderer,
+            renderer: {
+                setSize: (w,h) => renderer.setSize(w,h),
+                draw: (frame) => {
+                    this.shareFrame?.(frame);
+                    return renderer.draw(frame);
+                },
+            },
         });
         container.appendChild(element);
         this.canvas = element;

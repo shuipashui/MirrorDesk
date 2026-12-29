@@ -1,3 +1,4 @@
+import { createSharing } from "./sharing";
 import { ref, inject, type InjectionKey } from "vue";
 import type { AdbDaemonWebUsbDevice as Phone } from "@yume-chan/adb-daemon-webusb";
 import { AdbClient } from "./components/Scrcpy/adb-client";
@@ -34,6 +35,7 @@ export function createSession(
     automation: createAutomation(state, phone?.raw.serialNumber),
     recorder,
     state,
+    sharing: createSharing(state),
     studio: createStudio(state),
   };
 }

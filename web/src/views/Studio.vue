@@ -1,12 +1,13 @@
 <script setup>
 import { computed, ref, shallowRef, watch, onUnmounted, nextTick } from "vue";
 import AutomationPanel from "./AutomationPanel.vue";
+import SharePanel from "./SharePanel.vue";
 import TransferPanel from "./TransferPanel.vue";
 import { drawMark, tools } from "../annotations";
 import { useWorkbench } from "../workbench";
 const { group, sessions, metrics } = useWorkbench();
 import { useSession } from "../session";
-const { state, studio, phone, automation } = useSession();
+const { state, studio, phone, automation, sharing } = useSession();
 const {
   shots,
   selected,
@@ -144,7 +145,11 @@ async function edit() {
   open();
   await capture();
 }
-defineExpose({ open, edit, review });
+function showSharing() {
+  tab.value = "远程分享";
+  open();
+}
+defineExpose({ open, edit, review, showSharing });
 const cancel = (e) => {
   if (e.key === "Escape" && automation.recorder.recording.value) {
     e.preventDefault();
@@ -175,6 +180,7 @@ watch(
   },
 );
 onUnmounted(() => {
+  sharing.stop();
   clearInterval(timer);
   window.removeEventListener("keydown", cancel, true);
   clear();
@@ -448,8 +454,14 @@ function series(i) {
       >
         {{ t }}
       </button>
-      <button disabled class="remote" title="远程分享尚未开放">
-        <v-icon size="16">mdi-cast</v-icon> 远程分享 · 筹备中
+      <button
+        class="remote"
+        :class="{ on: tab === '远程分享' }"
+        :disabled="!connected"
+        title="连接手机后分享"
+        @click="tab = '远程分享'"
+      >
+        <v-icon size="16">mdi-cast</v-icon> 远程分享
       </button>
       <button v-if="notice" class="feedback" role="status" @click="notice = ''">
         {{ notice }} ×
@@ -623,6 +635,7 @@ function series(i) {
       v-else-if="tab === '自动化'"
       @run="dialog.close()"
     />
+    <SharePanel v-else-if="tab === '远程分享'" />
     <TransferPanel v-else-if="tab === '文件'" />
     <section v-else-if="tab === '手势'">
       <h2>手势录制</h2>
@@ -637,7 +650,12 @@ function series(i) {
       <div class="row">
         <button
           class="on"
-          :disabled="!ready || !!mode || automation.running.value"
+          :disabled="
+            !ready ||
+            !!mode ||
+            automation.running.value ||
+            sharing.phase.value !== 'idle'
+          "
           @click="
             begin();
             dialog.close();
@@ -646,7 +664,13 @@ function series(i) {
           开始录制
         </button>
         <button
-          :disabled="!count || !!mode || !ready || automation.running.value"
+          :disabled="
+            !count ||
+            !!mode ||
+            !ready ||
+            automation.running.value ||
+            sharing.phase.value !== 'idle'
+          "
           @click="
             dialog.close();
             group.stop('回放期间已停止群控');

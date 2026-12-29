@@ -72,6 +72,7 @@ async function disconnect(session: Session, reason?: unknown) {
   closing.add(phone.raw);
   sessions.value = sessions.value.filter((s) => s !== session);
   emit("sessions", sessions.value);
+  session.sharing.stop();
   session.recorder.dispose();
   if (reason && !busy.value && !disposed) {
     target.value = phone;

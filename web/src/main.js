@@ -1,5 +1,6 @@
 import { createApp } from 'vue'
-import App from './App.vue'
+import { defineAsyncComponent } from 'vue'
+const App = defineAsyncComponent(location.hash.startsWith('#watch=') ? () => import('./views/Viewer.vue') : () => import('./App.vue'))
 import { createVuetify } from 'vuetify'
 import { aliases, mdi } from 'vuetify/iconsets/mdi'
 import 'vuetify/styles'

@@ -35,7 +35,10 @@ const visible = computed(() =>
 );
 function show(ids: number[] = []) {
   for (const s of sessions.value)
-    if (ids.length && !ids.includes(s.id)) s.automation.stop();
+    if (ids.length && !ids.includes(s.id)) {
+      s.automation.stop();
+      s.sharing.stop();
+    }
   filter.value = ids;
   focused.value = undefined;
 }
@@ -63,6 +66,7 @@ const gridStyle = computed(() => ({
   "--mouse": cursors.find((c) => c[0] === cursor.value)?.[1] ?? "default",
 }));
 function escape(e: KeyboardEvent) {
+  if (e.key === "Escape") for (const s of sessions.value) s.sharing.deny();
   if (e.key === "Escape" && group.active.value.length) {
     e.preventDefault();
     e.stopImmediatePropagation();
@@ -76,7 +80,11 @@ function hide() {
     group.stop("已离开多屏视图，群控已停止");
 }
 function focus(id: number) {
-  for (const s of sessions.value) if (s.id !== id) s.automation.stop();
+  for (const s of sessions.value)
+    if (s.id !== id) {
+      s.automation.stop();
+      s.sharing.stop();
+    }
   group.stop("单独查看时已停止群控");
   focused.value = focused.value ? undefined : id;
 }

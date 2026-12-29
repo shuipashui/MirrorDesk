@@ -7,7 +7,7 @@ Control Android phones with your mouse and keyboard. Both versions support multi
 | Requirements | Windows 10 or 11 x64, portable ZIP | Desktop Chrome or Edge, no app to install |
 | Connection | USB or Wi-Fi | USB only |
 | Controls | Separate windows, single-app mirroring, floating mini window | Tiled screens, device groups, synchronized controls, key mapping |
-| Highlights | Audio forwarding, phone camera, file manager | Gesture replay, visual scripts, screenshot comparison |
+| Highlights | Audio forwarding, phone camera, file manager | Remote viewing and control, visual scripts, screenshot comparison |
 | Guides in Chinese | [Desktop guide](portable.txt) · [Releases](https://github.com/shuipashui/MirrorDesk/releases) | [Web guide](web/README.md) |
 
 **First USB connection** — Enable USB debugging in Android developer options and connect a USB data cable. Approve the prompt on your phone only if you trust the computer.
