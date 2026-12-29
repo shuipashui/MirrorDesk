@@ -222,9 +222,10 @@ def panel_state(text):
 
 
 class MirrorDesk(shell_tools.DesktopShell, SessionOptions, Desktop, tk.Tk):
-    def __init__(self):
+    def __init__(self, resume_serials=()):
         mirror_window.enable_dpi()
         super().__init__()
+        self.resume_serials = tuple(dict.fromkeys(resume_serials))
         self.density = max(1, round(self.winfo_fpixels("1i") / 96, 2))
         self.title(APP_NAME)
         width = min(self.px(960), self.winfo_screenwidth()-self.px(28))
@@ -637,6 +638,15 @@ class MirrorDesk(shell_tools.DesktopShell, SessionOptions, Desktop, tk.Tk):
         self.update_selection()
         if ok:
             self.connections_changed(ready)
+        if ok and self.resume_serials:
+            # Explicit one-shot restart: never substitute another connected phone.
+            requested, self.resume_serials = self.resume_serials, ()
+            for serial in requested:
+                if any(d.serial == serial for d in ready):
+                    self.tree.selection_set(serial)
+                    self.tree.focus(serial)
+                    self.update_selection()
+                    self.start_mirror()
 
     def usb_watch_changed(self):
         if self.usb_watch.get():
@@ -4309,12 +4319,13 @@ if __name__ == "__main__":
         decoder = phone_camera.Decoder()
         decoder.close()
         raise SystemExit(0)
+    serials = sys.argv[2:] if sys.argv[1:2] == ["--resume"] else ()
     instance = shell_tools.Instance()
     if not instance.primary:
         raise SystemExit(0)
     shell_tools.install_logging()
     try:
-        app = MirrorDesk()
+        app = MirrorDesk(serials)
         app.instance = instance
         app.mainloop()
     finally:

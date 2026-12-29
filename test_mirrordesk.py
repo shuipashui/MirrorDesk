@@ -1666,6 +1666,16 @@ class DesktopTests(unittest.TestCase):
             self.assertEqual(user.SetWindowPos.call_args.args[:2], (20, -1))
             user.SetForegroundWindow.assert_not_called()
 
+    def test_resume_only_requested_connected_sessions_once(self):
+        w = self.ui
+        launched = []
+        with patch.object(w, "start_mirror", side_effect=lambda: launched.append(w.option_serial)):
+            w.resume_serials = ("missing", self.wifi.serial, self.phone.serial, "offline")
+            found = [self.phone, self.wifi, Device("offline", "offline"), Device("other", "device")]
+            w.show_devices(found, 0)
+            w.show_devices(found, 0)
+            self.assertEqual(launched, [self.wifi.serial, self.phone.serial])
+
     def test_multiple_sidebars_independent_switches_and_targets(self):
         w = self.ui
         a, b = self.phone.serial, self.wifi.serial
