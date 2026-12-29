@@ -16,23 +16,15 @@
   <a href="https://github.com/shuipashui/MirrorDesk/releases">Releases</a>
 </p>
 
-## Choose an edition
-
 Both editions support multiple devices, region mirroring, screenshot annotation and screen recording. Invite someone to watch from a phone or computer and grant remote control separately. The interface is in Simplified Chinese.
-
-| | Windows desktop | Web |
-| --- | --- | --- |
-| Requirements | Windows 10 or 11 x64, portable ZIP | Desktop Chrome or Edge, no installation |
-| Connection | USB or Wi-Fi | USB |
-| Multiple devices | Separate windows with individual quality and sidebar settings | Tiled screens with synchronized taps, swipes and navigation |
-| Highlights | Single-app mirroring, floating mini window, audio forwarding, file manager | Record and replay actions, map keys, compare screenshots |
-| Guides in Chinese | [Desktop guide](portable.txt) | [Web guide](web/README.md) |
 
 ## Quick start
 
 For USB connections, enable **USB debugging** in Android developer options and connect a USB data cable. Approve debugging only on computers you trust.
 
 ### Windows desktop
+
+Connect over USB or Wi-Fi on Windows 10 or 11 x64. Each phone opens in its own window. Mirror a single app, keep a floating mini window on top, forward audio or manage files. [Desktop guide](portable.txt)
 
 Extract the entire [MirrorDesk-win64.zip](https://github.com/shuipashui/MirrorDesk/releases/latest/download/MirrorDesk-win64.zip) archive, run `MirrorDesk.exe` and double-click a device to start mirroring. Right-click a device row or sidebar arrow to take a screenshot, record or select a region.
 
@@ -41,7 +33,9 @@ Extract the entire [MirrorDesk-win64.zip](https://github.com/shuipashui/MirrorDe
 
 ### Web
 
-[Open MirrorDesk](https://shuipashui.github.io/MirrorDesk/) in Chrome or Edge, click **连接手机** and select your USB device. After connecting multiple phones, choose **群控** to select a primary device and the phones that follow it.
+Connect via USB in desktop Chrome or Edge without installing a client. View phones side by side, replay actions, map keys and compare screenshots. [Web guide](web/README.md)
+
+[Open MirrorDesk](https://shuipashui.github.io/MirrorDesk/), click **连接手机** and select your USB device. After connecting multiple phones, choose **群控** to select a primary device and the phones that follow it.
 
 > To switch from desktop, click **切换到网页版** to release USB. If the desktop app is closed, run `释放 USB.cmd` from the extracted folder. This disconnects all devices from the local ADB server.
 
