@@ -1,3 +1,4 @@
+import { createPictureSource } from "./shareFrames";
 import { ref } from "vue";
 import { AndroidKeyCode, ScrcpyPointerId } from "@yume-chan/scrcpy";
 import type { ScrcpyState } from "./components/Scrcpy/scrcpy-state";
@@ -143,6 +144,7 @@ export function createSharing(state: ScrcpyState) {
   let input: ReturnType<typeof createRemoteInput>;
   let client: ScrcpyState["scrcpy"];
   let refreshStatic: number;
+  let requestPicture: () => void, requestVideo: () => void;
   function valid() {
     return (
       state.running &&
@@ -163,6 +165,7 @@ export function createSharing(state: ScrcpyState) {
     code = url.value = "";
     error.value = reason;
     clearInterval(refreshStatic);
+    requestPicture = requestVideo = undefined;
     state.shareFrame = undefined;
     state.stopShare = undefined;
     input?.grant();
@@ -227,7 +230,7 @@ export function createSharing(state: ScrcpyState) {
       period = Date.now();
     const current = createLink(true, lan, {
       invite(hash) {
-        url.value = location.origin + location.pathname + hash;
+        url.value = location.origin + location.pathname + "?share=2" + hash;
         phase.value = "invited";
       },
       reply() {},
@@ -253,6 +256,9 @@ export function createSharing(state: ScrcpyState) {
           stop("请求过于频繁，已停止分享");
           return;
         }
+        // Both transports remain unavailable until the host accepts the code.
+        if (m.type === "picture") requestPicture?.();
+        if (m.type === "stream") requestVideo?.();
         if (m.type === "request" && phase.value === "view")
           phase.value = "request";
         if (m.type === "release") deny();
@@ -338,7 +344,37 @@ export function createSharing(state: ScrcpyState) {
           failed();
         }
       };
-      stream = surface.captureStream(24);
+      let pictures = false;
+      const sendPicture = createPictureSource(
+        surface,
+        () =>
+          current === link &&
+          valid() &&
+          Date.now() < deadline &&
+          pictures &&
+          last !== -Infinity,
+        current.picture,
+      );
+      requestPicture = () => {
+        pictures = true;
+        if (stream) stream.getVideoTracks()[0].enabled = false;
+        void sendPicture().catch(() => current.send({ type: "picture-error" }));
+      };
+      requestVideo = () => {
+        pictures = false;
+        if (stream) {
+          stream.getVideoTracks()[0].enabled = true;
+          return;
+        }
+        try {
+          stream = surface.captureStream(24);
+          void current
+            .beginVideo(stream)
+            .catch(() => current.send({ type: "no-video" }));
+        } catch {
+          current.send({ type: "no-video" });
+        }
+      };
       state.shareFrame = draw;
       // Repaint static screens after the receiver's video transceiver starts.
       const started = performance.now();
@@ -349,6 +385,8 @@ export function createSharing(state: ScrcpyState) {
         }
         const now = performance.now();
         if (
+          !pictures &&
+          stream &&
           last !== -Infinity &&
           now - last >= (now - started < 4000 ? 90 : 850)
         ) {
@@ -369,8 +407,7 @@ export function createSharing(state: ScrcpyState) {
           image.close();
         })
         .catch(() => {});
-      current.send({ type: "view", cropped: !!state.region });
-      await current.beginVideo(stream);
+      current.send({ type: "view", cropped: !!state.region, pictures: true });
     } catch {
       failed();
     }

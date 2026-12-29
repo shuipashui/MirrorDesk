@@ -1,17 +1,18 @@
 // One invitation, one DTLS connection. The invitation secret stays in the URL fragment.
+import { zlibSync, unzlibSync } from "fflate";
+import { sendPicture, pictureReader } from "./shareFrames";
 import type { DataConnection, Peer } from "peerjs";
 const utf8 = new TextEncoder();
 function pack(bytes: Uint8Array) {
   return btoa(String.fromCharCode(...bytes))
-    .replaceAll("+", "-")
-    .replaceAll("/", "_")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
     .replace(/=+$/, "");
 }
 function unpack(s: string) {
   if (!/^[A-Za-z0-9_-]{1,16000}$/.test(s)) throw Error("无效的配对信息");
-  return Uint8Array.from(
-    atob(s.replaceAll("-", "+").replaceAll("_", "/")),
-    (c) => c.charCodeAt(0),
+  return Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) =>
+    c.charCodeAt(0),
   );
 }
 export function token(size = 16) {
@@ -72,28 +73,38 @@ function fingerprint(s: string) {
   if (fingerprints.size !== 1) throw Error("无法核对连接身份");
   return [...fingerprints][0];
 }
-async function compact(s: string) {
-  const stream = new Blob([s])
-    .stream()
-    .pipeThrough(new CompressionStream("deflate"));
-  return pack(new Uint8Array(await new Response(stream).arrayBuffer()));
+// Keep the same zlib wire format on browsers without CompressionStream.
+export async function compact(s: string) {
+  return pack(zlibSync(utf8.encode(s)));
 }
-async function expand(s: string) {
-  const reader = new Blob([unpack(s)])
-    .stream()
-    .pipeThrough(new DecompressionStream("deflate"))
-    .getReader();
-  const decoder = new TextDecoder();
-  let result = "";
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) return localSDP(result);
-    result += decoder.decode(value, { stream: true });
-    if (result.length > 48000) {
-      void reader.cancel();
-      throw Error("配对信息过长");
-    }
+export async function expand(s: string) {
+  const bytes = unzlibSync(unpack(s), { out: new Uint8Array(48001) });
+  if (bytes.length > 48000) throw Error("配对信息过长");
+  return localSDP(new TextDecoder().decode(bytes));
+}
+export function supportIssue() {
+  if (!window.isSecureContext || !window.crypto?.subtle)
+    return "当前浏览器未启用安全连接，请用 Chrome 或 Edge 打开原始 HTTPS 邀请链接。";
+  if (
+    !window.RTCPeerConnection ||
+    !RTCPeerConnection.prototype.createDataChannel
+  )
+    return "当前浏览器不支持或禁用了 WebRTC 数据通道。请用 Chrome 或 Edge 打开原始邀请链接。";
+  return "";
+}
+export function connectionError(e: unknown) {
+  if (e instanceof DOMException) {
+    if (e.name === "NotAllowedError" || e.name === "SecurityError")
+      return "浏览器阻止了点对点连接，请检查网络权限或改用 Chrome / Edge。";
+    return (
+      "浏览器无法完成配对（" +
+      e.name +
+      "），请使用 Chrome / Edge 重新打开邀请。"
+    );
   }
+  if (e instanceof Error && /^[\u4e00-\u9fff]/.test(e.message))
+    return e.message;
+  return "无法读取配对信息，请检查邀请链接是否完整，或重新创建邀请。";
 }
 
 type Handlers = {
@@ -102,6 +113,7 @@ type Handlers = {
   connected: () => void;
   event: (data: any) => void;
   track: (track: MediaStreamTrack) => void;
+  picture?: (image: Blob) => void;
   fail: (message: string) => void;
 };
 export function createLink(host: boolean, lan: boolean, events: Handlers) {
@@ -129,9 +141,18 @@ export function createLink(host: boolean, lan: boolean, events: Handlers) {
     close();
     events.fail(reason);
   }
+  function picture(bytes: ArrayBuffer) {
+    if (!host || closed || !paired) return false;
+    try {
+      return sendPicture(channel, bytes);
+    } catch {
+      fail();
+      return false;
+    }
+  }
   function send(msg: unknown) {
     if (closed || !paired || channel.readyState !== "open") return;
-    if (channel.bufferedAmount > 131072) {
+    if (channel.bufferedAmount > (host ? 524288 : 131072)) {
       fail("网络拥堵，已停止分享");
       return;
     }
@@ -210,14 +231,20 @@ export function createLink(host: boolean, lan: boolean, events: Handlers) {
         throw Error();
       signalBusy = true;
       if (host && pc.signalingState !== "have-local-offer") throw Error();
-      await pc.setRemoteDescription({
-        type: host ? "answer" : "offer",
-        sdp: sdp(msg.sdp),
-      });
-      if (!host) {
-        video = true;
-        await pc.setLocalDescription(await pc.createAnswer());
-        send({ type: "answer", sdp: sdp(pc.localDescription.sdp) });
+      try {
+        await pc.setRemoteDescription({
+          type: host ? "answer" : "offer",
+          sdp: sdp(msg.sdp),
+        });
+        if (!host) {
+          video = true;
+          await pc.setLocalDescription(await pc.createAnswer());
+          send({ type: "answer", sdp: sdp(pc.localDescription.sdp) });
+        }
+      } catch {
+        // An unsupported video codec should not take down the authenticated data path.
+        if (host) send({ type: "no-video" });
+        else events.event({ type: "no-video" });
       }
       return;
     }
@@ -230,6 +257,8 @@ export function createLink(host: boolean, lan: boolean, events: Handlers) {
       return;
     }
     channel = dc;
+    dc.binaryType = "arraybuffer";
+    const readPicture = pictureReader();
     if (peer) {
       // No more signaling via the broker, including video negotiation.
       peer.disconnect();
@@ -250,6 +279,16 @@ export function createLink(host: boolean, lan: boolean, events: Handlers) {
     let queue = Promise.resolve(),
       queued = 0;
     dc.addEventListener("message", (e) => {
+      if (closed) return;
+      if (e.data instanceof ArrayBuffer && paired && !host && events.picture) {
+        try {
+          const image = readPicture(e.data);
+          if (image) events.picture(image);
+        } catch {
+          fail("兼容画面数据异常");
+        }
+        return;
+      }
       if (
         ++queued > 64 ||
         typeof e.data !== "string" ||
@@ -316,8 +355,8 @@ export function createLink(host: boolean, lan: boolean, events: Handlers) {
     return true;
   }
   async function start(hash = "", turn?: RTCIceServer) {
-    if (!window.isSecureContext || !window.RTCPeerConnection || !crypto.subtle)
-      throw Error("请在支持 WebRTC 的 HTTPS 浏览器中打开");
+    const issue = supportIssue();
+    if (issue) throw Error(issue);
     const invite = host
       ? { id: token(), secret: token(32), offer: "" }
       : invitation(hash);
@@ -334,8 +373,6 @@ export function createLink(host: boolean, lan: boolean, events: Handlers) {
       "#watch=" + (lan ? "lan" : "auto") + "." + id + "." + invite.secret;
     timeout = window.setTimeout(() => fail("邀请已过期，请重新创建"), 300000);
     if (lan) {
-      if (!window.CompressionStream || !window.DecompressionStream)
-        throw Error("此浏览器不支持手动配对，请使用自动连接");
       pc = new RTCPeerConnection({
         iceServers: [],
         bundlePolicy: "max-bundle",
@@ -409,6 +446,6 @@ export function createLink(host: boolean, lan: boolean, events: Handlers) {
       }
     });
   }
-  return { start, answer, beginVideo, send, close };
+  return { start, answer, beginVideo, send, picture, close };
 }
 export type Link = ReturnType<typeof createLink>;
