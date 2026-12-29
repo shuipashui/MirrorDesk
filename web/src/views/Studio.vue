@@ -304,7 +304,11 @@ function series(i) {
         @click="tab = t"
       >
         {{ t }}</button
-      ><button class="end" aria-label="关闭" @click="dialog.close()">✕</button>
+      >
+      <button disabled class="remote" title="远程分享尚未开放">
+        <v-icon size="16">mdi-cast</v-icon> 远程分享 · 筹备中
+      </button>
+      <button class="end" aria-label="关闭" @click="dialog.close()">✕</button>
     </header>
     <section v-if="tab === '截图'">
       <div class="row">
@@ -561,6 +565,7 @@ header {
   border-bottom: 1px solid #e7eeeb;
   padding-bottom: 14px;
 }
+dialog button.remote:disabled {opacity: 1; color: #677473; background: #f4f6f6; font-weight: 400; cursor: not-allowed;}
 .end {
   margin-left: auto;
 }
