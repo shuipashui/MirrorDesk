@@ -18,37 +18,55 @@
 
 桌面版和网页版都支持多设备投屏、局部框选、截图标注和录屏。你还可以邀请他人在手机或电脑上观看投屏，远程控制需单独授权。
 
-## 快速开始
+> 首次通过 USB 连接时，在手机的「开发者选项」中开启「USB 调试」，用数据线连接电脑。仅在信任的电脑上允许调试。
 
-首次通过 USB 连接时，在手机的「开发者选项」中开启「USB 调试」，用数据线连接电脑。仅在信任的电脑上允许调试。
+## Windows 桌面版
 
-### Windows 桌面版
+适用于 Windows 10 / 11 x64。通过 USB 或 Wi-Fi 连接手机，每台设备都有独立的投屏窗口。
 
-适用于 Windows 10 / 11 x64，支持 USB 和 Wi-Fi 连接。每台手机都有独立窗口，也可以只投一个应用、切换到迷你悬浮窗、转发声音或管理手机文件。[桌面版指南](portable.txt)
-
-完整解压 [MirrorDesk-win64.zip](https://github.com/shuipashui/MirrorDesk/releases/latest/download/MirrorDesk-win64.zip)，运行 `MirrorDesk.exe`，双击设备名称开始投屏。右键点击设备行或侧栏箭头，可快速截图、录制或框选投屏区域。
-
-- **无线投屏**　Android 11 及以上设备与电脑连接同一 Wi-Fi 后，在「无线连接」中选择「扫码配对」。
+- **窗口管理**　只投一个应用，或把画面缩成迷你悬浮窗。每台设备可单独调整画质和侧栏。
 - **中文输入**　在「设置 → 键盘与鼠标」中选择用电脑输入法或手机输入法选字。
+- **日常工具**　转发手机声音、管理文件，右键点击设备行或侧栏箭头可快速截图和录制。
 
-### 网页版
+### 开始投屏
 
-在电脑上用 Chrome 或 Edge 通过 USB 直连手机，无需安装客户端。支持多屏并排、操作录制与回放、键位映射和多机截图对比。[网页版指南](web/README.md)
+1. 下载并完整解压 [MirrorDesk-win64.zip](https://github.com/shuipashui/MirrorDesk/releases/latest/download/MirrorDesk-win64.zip)，双击 `MirrorDesk.exe`。
+2. 用 USB 数据线连接手机，双击设备名称开始投屏。
 
-[打开网页版](https://shuipashui.github.io/MirrorDesk/)，点击「连接手机」并选择 USB 设备。连接多台手机后，点击「群控」选择主控和跟随设备。
+使用 Android 11 及以上版本时，也可以让手机和电脑连接同一 Wi-Fi，在「无线连接 → 扫码配对」中完成无线连接。
 
-> 从桌面版切换时，点击「切换到网页版」即可释放 USB。桌面版已退出时，可双击便携包里的 `释放 USB.cmd`。这会断开本机所有设备的 ADB 调试连接。
+[查看桌面版指南 →](portable.txt)
 
-<details>
-<summary><strong>从源码运行和打包 Windows 便携版</strong></summary>
+## 网页版
 
-安装带 Tk 的 64 位 Python 3.10 或更高版本。在项目根目录打开 PowerShell，保留 `tools` 目录。
+用电脑端 Chrome 或 Edge 通过 USB 直连手机，无需安装客户端。适合同时操作多台设备、对比画面或重复执行一组操作。
+
+- **多屏群控**　并排查看多台手机，按组同步点击、滑动和导航。
+- **操作自动化**　录制和回放操作，或将常用手势映射到键盘。
+- **截图对比**　在同一条时间线上选取不同设备的截图，拖动查看差异。
+
+### 连接设备
+
+1. [打开网页版](https://shuipashui.github.io/MirrorDesk/)，点击「连接手机」，选择 USB 设备并授权。
+2. 点击「添加设备」连接更多手机。需要同步操作时，在「群控」中选择主控和跟随设备。
+
+> **USB 被占用时**，点击桌面版的「切换到网页版」。如果桌面版已退出，双击便携包中的 `释放 USB.cmd`。这会断开本机所有设备的 ADB 调试连接。
+
+[查看网页版指南 →](web/README.md)
+
+## 本地构建
+
+安装带 Tk 的 64 位 Python 3.10 或更高版本，保留 `tools` 目录，在项目根目录打开 PowerShell。
+
+### 运行桌面版
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
 .\.venv\Scripts\python.exe app.py
 ```
+
+### 打包 Windows 便携版
 
 关闭程序后运行测试并打包。
 
@@ -58,8 +76,6 @@ python -m venv .venv
 ```
 
 输出文件为 `dist/MirrorDesk-win64.zip`。
-
-</details>
 
 ---
 
