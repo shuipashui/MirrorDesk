@@ -1,12 +1,18 @@
 # MirrorDesk · Android screen mirroring for Windows
 
+**[Download MirrorDesk for Windows x64 (portable ZIP)](https://github.com/shuipashui/MirrorDesk/releases/latest/download/MirrorDesk-win64.zip)**
+
 [简体中文](README.md) · [Download source](https://github.com/shuipashui/MirrorDesk/archive/refs/heads/main.zip) · [Report an issue](https://github.com/shuipashui/MirrorDesk/issues)
 
 MirrorDesk is a Windows GUI for scrcpy and ADB. Mirror an Android phone over USB or Wi-Fi, control it with your mouse and keyboard, record video, and transfer files. The interface is in Simplified Chinese. This guide pairs the main buttons with their English meanings.
 
 ## Run on Windows 10 or 11
 
-The source archive includes scrcpy and ADB for Windows x64. Install 64-bit Python 3.10 or later with Tk, extract the archive, and open PowerShell in the folder containing `app.py`.
+Extract the entire portable ZIP, open the `MirrorDesk` folder and double-click `MirrorDesk.exe`. Keep the `_internal` folder next to the executable. Python, scrcpy and ADB are included.
+
+### Run from source
+
+Install 64-bit Python 3.10 or later with Tk, extract the source archive, and open PowerShell in the folder containing `app.py`.
 
 ```powershell
 python -m venv .venv
@@ -14,7 +20,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe app.py
 ```
 
-For later launches, double-click `启动 MirrorDesk.bat`. If you have built a portable package, extract the entire ZIP and launch `MirrorDesk.exe`. That package includes Python.
+For later launches, double-click `启动 MirrorDesk.bat`.
 
 ## Connect a phone
 
@@ -30,7 +36,7 @@ For wireless mirroring on Android 11 or later, connect both devices to the same 
 | --- | --- |
 | 低延迟 60帧 | Limit the longer video edge to 1280 pixels and allow up to 60 fps. Choose 流畅 for up to 30 fps or 均衡 for more detail. Restart mirroring after changing the profile. |
 | 应用投屏 | Search by app or package name and double-click to launch a separate virtual display on Android 10+. Some apps restrict secondary displays or move their existing task. Save changes before closing the window. |
-| 设置 → 投屏键盘直输 | Type directly into the mirror. The default phone IME uses a physical keyboard via UHID. The desktop IME pastes committed Chinese text via the phone clipboard, replacing its contents. Restart mirroring after changing the mode. |
+| 设置 → 键盘与鼠标 | Type Chinese on the PC keyboard and select candidates on the phone (手机输入法选字, default) or on the PC (电脑输入法选字). PC mode replaces the phone clipboard. Restart mirroring after switching modes. |
 | 键盘输入 | The optional draft editor remains on the sidebar and in the toolbox. Ctrl+Enter replaces both clipboards and pastes the draft. |
 | 投屏侧栏 | Show a floating toolbar while the mirror has focus. Hover for labels. |
 | 转发声音 | Forward audio to the PC on supported devices running Android 11 or later. This is off by default. |

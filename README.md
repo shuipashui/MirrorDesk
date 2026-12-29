@@ -2,13 +2,17 @@
 
 在 Windows 上用鼠标和键盘操作安卓手机。支持 USB 和 Wi-Fi 连接，可以投整个屏幕、单个应用，也可以框选视频区域放进迷你窗。
 
-[下载源码 ZIP](https://github.com/shuipashui/MirrorDesk/archive/refs/heads/main.zip) · [使用说明](portable.txt) · [反馈问题](https://github.com/shuipashui/MirrorDesk/issues) · [English](README.en.md)
+用电脑键盘打中文时，可选择**手机输入法选字**（默认）或**电脑输入法选字**。
+
+**[下载 Windows 便携版（x64，免安装）](https://github.com/shuipashui/MirrorDesk/releases/latest/download/MirrorDesk-win64.zip)**
+
+[版本记录](https://github.com/shuipashui/MirrorDesk/releases) · [下载源码 ZIP](https://github.com/shuipashui/MirrorDesk/archive/refs/heads/main.zip) · [使用说明](portable.txt) · [反馈问题](https://github.com/shuipashui/MirrorDesk/issues) · [English](README.en.md)
 
 ## 启动
 
 适用于 Windows 10 / 11 x64。已包含 ADB 和 scrcpy。
 
-**便携版** 　完整解压 `MirrorDesk-win64.zip`，双击 `MirrorDesk.exe`，无需安装 Python。
+**便携版**　完整解压 [MirrorDesk-win64.zip](https://github.com/shuipashui/MirrorDesk/releases/latest/download/MirrorDesk-win64.zip)，打开 `MirrorDesk` 文件夹，双击 `MirrorDesk.exe`。请保留同目录下的 `_internal` 文件夹。
 
 **源码版** 　安装带 Tk 的 64 位 Python 3.10 或更高版本。解压源码，在 `app.py` 所在目录打开 PowerShell，首次运行以下命令。
 
@@ -33,7 +37,7 @@ python -m venv .venv
 | --- | --- |
 | 只看视频区域 | 设备旁「••• → 局部投屏」，框选后点「应用选区」。双击投屏边缘恢复完整画面 |
 | 切换迷你窗或全屏 | 按 `F8` 切换迷你窗，按 `F11` 切换全屏 |
-| 用电脑输入法打中文 | 「设置 → 键盘与鼠标 → 电脑输入法选字」，重新投屏后生效。输入会覆盖手机剪贴板 |
+| 切换中文输入方式 | 在「设置 → 键盘与鼠标」选择「手机输入法选字」或「电脑输入法选字」，重新投屏后生效。电脑选字会覆盖手机剪贴板 |
 | 截图或录屏 | 点「截图」进入编辑器，按 `Ctrl+S` 保存。点「录制」开始录屏，再点一次停止并保存 |
 
 <details>
