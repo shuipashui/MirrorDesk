@@ -66,7 +66,11 @@ export function createGroup() {
       return "请等待所选手机投屏就绪";
     if (members.some((s) => s.state.region))
       return "请先还原所选手机的局部投屏";
-    if (members.some((s) => s.studio.mode.value === "play"))
+    if (
+      members.some(
+        (s) => s.studio.mode.value === "play" || s.automation?.running.value,
+      )
+    )
       return "请先停止手势回放";
     stop();
     message.value = "";

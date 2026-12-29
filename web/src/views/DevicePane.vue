@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, provide, ref, watch } from "vue";
+import { computed, provide, ref, watch, nextTick } from "vue";
 import { sessionKey, type Session } from "../session";
 import { useWorkbench } from "../workbench";
+import { rememberMode } from "../inputMode";
 import Studio from "./Studio.vue";
 import DeviceShell from "../components/Device/DeviceShell.vue";
 import DeviceLogcat from "../components/Device/DeviceLogcat.vue";
@@ -14,7 +15,7 @@ const props = defineProps<{
   multi: boolean;
   focused: boolean;
 }>();
-defineEmits(["focus", "disconnect"]);
+const emit = defineEmits(["focus", "disconnect"]);
 provide(sessionKey, props.session);
 const manager = ref(false),
   tab = ref(0);
@@ -31,7 +32,97 @@ const role = computed(() => group.active.value.indexOf(props.session));
 watch(role, (v) => {
   if (v >= 0) manager.value = false;
 });
-const sidebar = props.session.sidebar;
+const { sidebar, state, input, hidFor } = props.session;
+const switching = ref(false),
+  mountedVideo = ref(true),
+  tip = ref("");
+const modeTitle = computed(() => (hidFor(input.value) ? "HID" : "标准"));
+let previous = "",
+  rotation = 0;
+function storeMode(choice: string) {
+  input.value = choice;
+  rememberMode(phone, choice);
+}
+async function switchMode(choice: string) {
+  if (switching.value || !state.running) return;
+  if (hidFor(choice) === state.hid) {
+    storeMode(choice);
+    return;
+  }
+  if (
+    props.session.recorder.recording ||
+    props.session.studio.mode.value ||
+    props.session.automation.running.value
+  ) {
+    tip.value = "请先停止当前录制或回放";
+    return;
+  }
+  if (role.value >= 0) group.stop("切换触控方式，群控已停止");
+  switching.value = true;
+  const old = state.scrcpy;
+  rotation = state.rotation;
+  previous = input.value;
+  mountedVideo.value = false;
+  await nextTick();
+  let timer: number;
+  try {
+    await Promise.race([
+      old.close().then(() => old.exited),
+      new Promise<never>((_, reject) => {
+        timer = window.setTimeout(
+          () => reject(new Error("投屏重启超时，请重新连接这台设备")),
+          8000,
+        );
+      }),
+    ]);
+    if (!props.session.client.device) return;
+    state.hid = hidFor(choice);
+    input.value = choice;
+    mountedVideo.value = true;
+  } catch (error) {
+    emit("disconnect", String(error));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+function ready() {
+  if (!switching.value) return;
+  state.rotation = rotation;
+  switching.value = false;
+  storeMode(input.value);
+  if (previous) tip.value = "已切换为" + modeTitle.value + "触控";
+  previous = "";
+}
+async function failure(reason: string) {
+  if (!switching.value || !previous || !props.session.client.device) {
+    emit("disconnect", reason);
+    return;
+  }
+  mountedVideo.value = false;
+  await nextTick();
+  state.hid = hidFor(previous);
+  input.value = previous;
+  previous = "";
+  tip.value = "切换失败，正在恢复原触控方式";
+  mountedVideo.value = true;
+}
+const dragOver = ref(false);
+const { transfer } = props.session;
+const { busy, percent, status } = transfer;
+function drag(e: DragEvent) {
+  if (!e.dataTransfer.types.includes("Files")) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = busy.value ? "none" : "copy";
+  dragOver.value = true;
+}
+async function drop(e: DragEvent) {
+  dragOver.value = false;
+  if (busy.value) return;
+  const list = Array.from(e.dataTransfer.files);
+  if (!list.length) return;
+  await transfer.send(list);
+  tip.value = name + " · " + status.value;
+}
 function manage() {
   if (role.value >= 0) group.stop("打开设备管理，群控已停止");
   manager.value = !manager.value;
@@ -50,7 +141,40 @@ const name =
         role === 0 ? "主控" : "跟随"
       }}</small>
       <strong :title="name + ' · ' + phone.serial">{{ name }}</strong>
-      <small v-if="session.state.hid" title="已启用 HID 触控">HID</small>
+      <v-menu location="bottom" :offset="5">
+        <template #activator="{ props: menu }">
+          <button
+            v-bind="menu"
+            class="mode"
+            :disabled="switching"
+            aria-label="切换触控方式"
+            title="切换触控方式"
+          >
+            {{ switching ? "切换中" : modeTitle
+            }}<v-icon size="13">mdi-chevron-down</v-icon>
+          </button>
+        </template>
+        <v-list density="compact" rounded="lg">
+          <v-list-subheader>仅重启此设备的画面</v-list-subheader>
+          <v-list-item
+            v-for="(title, k) in {
+              auto: '自动识别',
+              sdk: '标准触控',
+              hid: 'HID 触控',
+            }"
+            :key="k"
+            :active="input === k"
+            @click="switchMode(k)"
+            >{{ title }}</v-list-item
+          >
+        </v-list>
+      </v-menu>
+      <v-snackbar
+        :model-value="!!tip"
+        :timeout="3000"
+        @update:model-value="tip = ''"
+        >{{ tip }}</v-snackbar
+      >
       <Studio ref="studio" connected />
       <button
         :class="{ on: manager }"
@@ -74,8 +198,22 @@ const name =
       </button>
     </header>
     <div class="body">
-      <div class="screen" :style="{ '--aspect': session.aspect.value }">
-        <VideoContainer @failure="$emit('disconnect', $event)" />
+      <div
+        class="screen"
+        @dragover="drag"
+        @dragleave.self="dragOver = false"
+        @drop.prevent="drop"
+        :style="{ '--aspect': session.aspect.value }"
+      >
+        <div v-if="dragOver" class="drop" @dragleave="dragOver = false">
+          <span>{{
+            busy ? "文件传输中" : "发送到 " + name + " · Download"
+          }}</span>
+        </div>
+        <div v-if="busy" class="progress" role="status">
+          {{ percent }}% · {{ status }}
+        </div>
+        <VideoContainer v-if="mountedVideo" @failure="failure" @ready="ready" />
         <NavigationBar
           v-show="sidebar === 'on'"
           @collapse="sidebar = 'off'"
@@ -170,6 +308,13 @@ button {
   align-items: center;
   justify-content: center;
 }
+.mode {
+  padding: 4px 6px;
+  background: #e0f4eb;
+  color: #106452;
+  font-size: 12px;
+  gap: 0;
+}
 button:hover,
 .on {
   background: #e8f5f0;
@@ -196,6 +341,32 @@ button:hover,
   flex: 0 1 auto;
   width: calc((100cqh - 6px) * var(--aspect) + 6px);
   min-width: 0;
+}
+.drop,
+.progress {
+  position: absolute;
+  z-index: 4;
+  color: #124d42;
+  background: #e9faf4ed;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.drop {
+  inset: 8px;
+  border: 2px dashed #418b77;
+  padding: 12px;
+}
+.drop span {
+  pointer-events: none;
+}
+.progress {
+  bottom: 10px;
+  max-width: 85%;
+  padding: 7px 12px;
+  pointer-events: none;
 }
 .restore {
   background: #e1efe9;

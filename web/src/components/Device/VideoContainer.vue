@@ -11,7 +11,7 @@ import {
 import { useSession } from '../../session';
 import { useWorkbench } from '../../workbench';
 const session = useSession();
-const { client, state, studio } = session;
+const { client, state, studio,automation } = session;
 const { group, mouseNav, indicator } = useWorkbench();
 const dot = ref<HTMLElement>();
 function showDot(e: PointerEvent) {
@@ -30,7 +30,7 @@ function showDot(e: PointerEvent) {
 }
 
 const { recordTouch } = studio;
-const emit = defineEmits(['failure']);
+const emit = defineEmits(['failure','ready']);
 const videoContainer = ref<HTMLDivElement | null>(null);
 const pictureReady = ref(false);
 
@@ -106,6 +106,7 @@ const injectTouch = (action: AndroidMotionEventAction, e: PointerEvent) => {
 const handlePointerDown = (e: PointerEvent) => {
     if (!touchPipelineReady() || !isPointInCanvas(e.clientX, e.clientY)) return;
 
+    if(automation.running.value){automation.stop();return;}
     videoContainer.value?.focus({ preventScroll: true });
     e.preventDefault();
     e.stopPropagation();
@@ -194,6 +195,14 @@ const handleKeyEvent = (e: KeyboardEvent) => {
 
     const { type, code, ctrlKey, metaKey } = e;
 
+    const binding=automation.enabled.value && !ctrlKey && !metaKey && !e.altKey && automation.bindings.value.find(item=>item.code===code);
+    if(binding){
+        if(type==="keydown" && !e.repeat && !studio.mode.value && !state.region && !activePointers.size){
+            if(group.active.value.includes(session)){group.message.value='请先停止群控，再使用键位映射';return}
+            void automation.run([binding.step],binding.code)
+        }
+        return
+    }
     if (type === 'keydown' && (ctrlKey || metaKey)) {
         if (code === 'KeyV') {
             handlePaste();
@@ -228,10 +237,13 @@ onMounted(() => {
             };
             let lastFrame = '';
             state.onVideoReady = () => {
+                if (!pictureReady.value) emit('ready');
                 pictureReady.value = true;
                 const size = state.width + 'x' + state.height;
-                if (lastFrame && lastFrame !== size && group.active.value.includes(session)) {
-                    group.stop('设备画面尺寸改变，群控已停止');
+                if (lastFrame && lastFrame !== size) {
+                    automation.stop();
+                    if (group.active.value.includes(session))
+                        group.stop('设备画面尺寸改变，群控已停止');
                 }
                 lastFrame = size;
             };
@@ -247,6 +259,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+    automation.stop();
     resize.disconnect();
     state.dispose();
     activePointers.clear();

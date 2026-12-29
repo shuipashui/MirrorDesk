@@ -75,7 +75,7 @@ export class ScrcpyState {
     bitRatesCount = 0;
     connecting = false;
 
-    constructor(private readonly recorder: VideoRecorder, readonly hid = false) {}
+    constructor(private readonly recorder: VideoRecorder, public hid = false) {}
 
     get rotation(): number {
         return this._rotation;

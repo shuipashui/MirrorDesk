@@ -1,6 +1,6 @@
 <script setup>
 defineProps({ supported: Boolean });
-defineEmits(["connect", "studio"]);
+defineEmits(["connect"]);
 </script>
 <template>
   <section>
@@ -15,7 +15,6 @@ defineEmits(["connect", "studio"]);
         <button :disabled="!supported" @click="$emit('connect')">
           <v-icon start>mdi-usb</v-icon>连接手机
         </button>
-        <button class="link" @click="$emit('studio')">打开截图工作台 ↗</button>
         <p v-if="!supported">
           当前环境缺少 WebUSB 或 WebCodecs，请使用桌面版 Chrome / Edge。
         </p>
@@ -123,10 +122,6 @@ button:hover {
 }
 button:disabled {
   opacity: 0.5;
-}
-.link {
-  background: none;
-  color: #156759;
 }
 article {
   width: 380px;

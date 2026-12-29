@@ -8,7 +8,7 @@
 
 [版本记录](https://github.com/shuipashui/MirrorDesk/releases) · [下载源码 ZIP](https://github.com/shuipashui/MirrorDesk/archive/refs/heads/main.zip) · [使用说明](portable.txt) · [反馈问题](https://github.com/shuipashui/MirrorDesk/issues) · [English](README.en.md)
 
-**[打开网页版](https://shuipashui.github.io/MirrorDesk/)** · Chrome / Edge 通过 USB 投屏，支持多设备并排、群控、局部显示、多机截图对比和手势回放。[网页版使用说明](web/README.md)
+**[打开网页版](https://shuipashui.github.io/MirrorDesk/)** · Chrome / Edge 通过 USB 投屏，支持多设备分组与群控、键位映射、可视化脚本、拖放传文件和截图对比。[网页版使用说明](web/README.md)
 
 ## 启动
 

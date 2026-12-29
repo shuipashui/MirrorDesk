@@ -3,6 +3,8 @@ import type { AdbDaemonWebUsbDevice as Phone } from "@yume-chan/adb-daemon-webus
 import { AdbClient } from "./components/Scrcpy/adb-client";
 import { VideoRecorder } from "./components/Scrcpy/recorder";
 import { ScrcpyState } from "./components/Scrcpy/scrcpy-state";
+import { createAutomation } from "./automation";
+import { createTransfer } from "./transfer";
 import { preference } from "./workbench";
 import { createStudio } from "./studio";
 import { useHid } from "./components/Scrcpy/display";
@@ -14,23 +16,22 @@ export function createSession(
   mode = "auto",
 ) {
   const banner = client.device?.banner;
-  const hid = useHid(
-    mode,
-    phone?.name,
-    banner?.product,
-    banner?.model,
-    banner?.device,
-  );
+  const hidFor = (choice: string) =>
+    useHid(choice, phone?.name, banner?.product, banner?.model, banner?.device);
   const recorder = new VideoRecorder();
-  const state = new ScrcpyState(recorder, hid);
+  const state = new ScrcpyState(recorder, hidFor(mode));
   return {
     id: ++nextId,
+    hidFor,
+    input: ref(mode),
     aspect: ref(0.48),
     sidebar: phone?.raw.serialNumber
       ? preference("sidebar:" + phone.serial, "on")
       : ref("on"),
     phone,
     client,
+    transfer: createTransfer(client),
+    automation: createAutomation(state, phone?.raw.serialNumber),
     recorder,
     state,
     studio: createStudio(state),

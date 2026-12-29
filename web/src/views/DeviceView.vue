@@ -23,11 +23,25 @@ import Welcome from "./Welcome.vue";
 import DevicePane from "./DevicePane.vue";
 import { createSession, sessionKey, type Session } from "../session";
 const picker = ref(),
-  studio = ref(),
   focused = ref<number>();
 const supported = !!navigator.usb && !!window.VideoDecoder;
 const sessions = shallowRef<Session[]>([]);
 provide(sessionKey, createSession());
+const filter = ref<number[]>([]);
+const visible = computed(() =>
+  sessions.value.filter(
+    (s) => !filter.value.length || filter.value.includes(s.id),
+  ),
+);
+function show(ids: number[] = []) {
+  for (const s of sessions.value)
+    if (ids.length && !ids.includes(s.id)) s.automation.stop();
+  filter.value = ids;
+  focused.value = undefined;
+}
+function preventFileNavigation(e: DragEvent) {
+  if (e.dataTransfer?.types.includes("Files")) e.preventDefault();
+}
 const bench = createWorkbench(sessions);
 provide(workbenchKey, bench);
 const { group, cursor, columns } = bench;
@@ -43,7 +57,7 @@ const gridStyle = computed(() => ({
     : columnsFor(
         ww.value,
         hh.value - 48,
-        sessions.value.map((s) => s.aspect.value),
+        visible.value.map((s) => s.aspect.value),
         columns.value,
       ),
   "--mouse": cursors.find((c) => c[0] === cursor.value)?.[1] ?? "default",
@@ -57,14 +71,19 @@ function escape(e: KeyboardEvent) {
 }
 function hide() {
   if (document.hidden || document.fullscreenElement)
+    for (const s of sessions.value) s.automation.stop();
+  if (document.hidden || document.fullscreenElement)
     group.stop("已离开多屏视图，群控已停止");
 }
 function focus(id: number) {
+  for (const s of sessions.value) if (s.id !== id) s.automation.stop();
   group.stop("单独查看时已停止群控");
   focused.value = focused.value ? undefined : id;
 }
 onMounted(() => {
   window.addEventListener("resize", size);
+  window.addEventListener("dragover", preventFileNavigation);
+  window.addEventListener("drop", preventFileNavigation);
   window.addEventListener("keydown", escape, true);
   document.addEventListener("visibilitychange", hide);
   document.addEventListener("fullscreenchange", hide);
@@ -72,6 +91,8 @@ onMounted(() => {
 onUnmounted(() => {
   group.stop();
   window.removeEventListener("resize", size);
+  window.removeEventListener("dragover", preventFileNavigation);
+  window.removeEventListener("drop", preventFileNavigation);
   window.removeEventListener("keydown", escape, true);
   document.removeEventListener("visibilitychange", hide);
   document.removeEventListener("fullscreenchange", hide);
@@ -85,6 +106,11 @@ function update(next: Session[]) {
     focused.value = undefined;
   if (group.active.value.some((s) => !next.includes(s)))
     group.stop("群控设备已断开，同步已停止");
+  if (
+    next.length > sessions.value.length ||
+    filter.value.some((id) => !next.some((s) => s.id === id))
+  )
+    show();
   sessions.value = next;
 }
 </script>
@@ -97,7 +123,8 @@ function update(next: Session[]) {
         <PairedDevices ref="picker" @sessions="update" />
       </div>
       <SettingsPage />
-      <ScreenControls @grid="focused = undefined" />
+      <button v-if="filter.length" class="add" @click="show()">显示全部</button>
+      <ScreenControls @grid="show()" @filter="show($event)" />
       <button
         class="add"
         v-if="sessions.length"
@@ -107,7 +134,7 @@ function update(next: Session[]) {
         <v-icon size="18">mdi-plus</v-icon><span>添加设备</span>
       </button>
       <div v-show="!sessions.length">
-        <Studio ref="studio" :connected="false" />
+        <Studio :connected="false" />
       </div>
       <v-btn
         v-if="!sessions.length"
@@ -126,11 +153,7 @@ function update(next: Session[]) {
   </v-app-bar>
   <v-main>
     <div class="stage" v-if="!sessions.length">
-      <Welcome
-        @studio="studio.open()"
-        :supported="supported"
-        @connect="picker.handleAddDevice()"
-      />
+      <Welcome :supported="supported" @connect="picker.handleAddDevice()" />
     </div>
     <div
       v-else
@@ -143,7 +166,7 @@ function update(next: Session[]) {
       <DevicePane
         v-for="s in sessions"
         :key="s.id"
-        v-show="!focused || focused === s.id"
+        v-show="focused ? focused === s.id : visible.includes(s)"
         :session="s"
         :multi="sessions.length > 1"
         :focused="s.id === focused"

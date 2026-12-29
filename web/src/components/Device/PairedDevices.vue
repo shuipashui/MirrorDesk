@@ -5,6 +5,7 @@ import type { AdbDaemonWebUsbDevice as Phone } from "@yume-chan/adb-daemon-webus
 import client, { AdbClient } from "../Scrcpy/adb-client";
 import { diagnose, retryTarget, type Stage } from "../Scrcpy/connection";
 import { createSession, type Session } from "../../session";
+import { inputMode, rememberMode } from "../../inputMode";
 import DeviceGuide from "./DeviceGuide.vue";
 
 const emit = defineEmits<{ sessions: [sessions: Session[]] }>();
@@ -18,22 +19,8 @@ const active = computed(() => sessions.value[0]?.phone);
 const sessionFor = (phone: Phone) =>
   sessions.value.find((s) => same(s.phone, phone));
 const closing = new Set<USBDevice>();
-const modes = new WeakMap<USBDevice, string>();
-function inputMode(phone: Phone) {
-  if (modes.has(phone.raw)) return modes.get(phone.raw);
-  try {
-    if (phone.raw.serialNumber)
-      return localStorage.getItem("md:input:" + phone.serial) || "auto";
-  } catch {}
-  return "auto";
-}
 function setMode(phone: Phone, event: Event) {
-  const mode = (event.target as HTMLSelectElement).value;
-  modes.set(phone.raw, mode);
-  try {
-    if (phone.raw.serialNumber)
-      localStorage.setItem("md:input:" + phone.serial, mode);
-  } catch {}
+  rememberMode(phone, (event.target as HTMLSelectElement).value);
 }
 const issue = ref<ReturnType<typeof diagnose>>();
 const phase = ref<"idle" | "choose" | "usb" | "auth">("idle");

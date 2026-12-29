@@ -1,10 +1,12 @@
 <script setup>
 import { computed, ref, shallowRef, watch, onUnmounted, nextTick } from "vue";
+import AutomationPanel from "./AutomationPanel.vue";
+import TransferPanel from "./TransferPanel.vue";
 import { drawMark, tools } from "../annotations";
 import { useWorkbench } from "../workbench";
 const { group, sessions, metrics } = useWorkbench();
 import { useSession } from "../session";
-const { state, studio, phone } = useSession();
+const { state, studio, phone, automation } = useSession();
 const {
   shots,
   selected,
@@ -135,6 +137,11 @@ async function edit() {
 }
 defineExpose({ open, edit });
 const cancel = (e) => {
+  if (e.key === "Escape" && automation.running.value) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    automation.stop();
+  }
   if (e.key === "Escape" && mode.value) stop();
 };
 window.addEventListener("keydown", cancel, true);
@@ -396,6 +403,15 @@ function series(i) {
   >
     {{ stats.at(-1)[0] }} FPS · {{ stats.at(-1)[1] }} Mb/s
   </span>
+  <button
+    v-if="
+      automation.running.value && automation.progress.value.startsWith('脚本 ')
+    "
+    class="stop"
+    @click="automation.stop()"
+  >
+    ■ 停止 {{ automation.progress.value }}
+  </button>
   <button v-if="mode" class="stop" @click="stop">
     ■ {{ mode === "play" ? "停止回放" : "停止录制" }}
   </button>
@@ -409,7 +425,9 @@ function series(i) {
     </div>
     <header>
       <button
-        v-for="t of ['截图', '手势', '性能', '输入']"
+        v-for="t of connected
+          ? ['截图', '手势', '自动化', '文件', '性能', '输入']
+          : ['截图', '手势', '性能', '输入']"
         :class="{ on: t === tab }"
         @click="tab = t"
       >
@@ -585,6 +603,8 @@ function series(i) {
         </button>
       </div>
     </section>
+    <AutomationPanel v-else-if="tab === '自动化'" @run="dialog.close()" />
+    <TransferPanel v-else-if="tab === '文件'" />
     <section v-else-if="tab === '手势'">
       <h2>手势录制</h2>
       <p>
@@ -594,7 +614,7 @@ function series(i) {
       <div class="row">
         <button
           class="on"
-          :disabled="!ready || !!mode"
+          :disabled="!ready || !!mode || automation.running.value"
           @click="
             begin();
             dialog.close();
@@ -603,7 +623,7 @@ function series(i) {
           开始录制
         </button>
         <button
-          :disabled="!count || !!mode || !ready"
+          :disabled="!count || !!mode || !ready || automation.running.value"
           @click="
             dialog.close();
             group.stop('回放期间已停止群控');
@@ -611,6 +631,13 @@ function series(i) {
           "
         >
           回放一次
+        </button>
+        <button
+          v-if="automation.running.value"
+          class="stop"
+          @click="automation.stop()"
+        >
+          ■ 停止 {{ automation.progress.value }}
         </button>
         <button v-if="mode" @click="stop">停止</button>{{ count }} 个事件
       </div>

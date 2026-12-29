@@ -142,9 +142,7 @@ function reset() {
               false-value="no"
             />右键返回，中键回桌面</label
           >
-          <p>
-            如需切换 HID 与标准触控，先断开该手机，再从设备列表选择输入方式。
-          </p>
+          <p>点击手机标题旁的「标准」或「HID」可直接切换触控方式。</p>
         </template>
         <template v-else>
           <h3>设备侧栏</h3>
