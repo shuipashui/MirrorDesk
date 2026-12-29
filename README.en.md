@@ -47,15 +47,17 @@ For wireless mirroring on Android 11 or later, connect both devices to the same 
 
 ## Test and build a portable ZIP
 
-Run these commands from the project folder after creating the virtual environment. The dependencies include Pillow for image editing and zxing-cpp for QR codes.
+On Windows 10 or 11 x64, install 64-bit Python 3.10 or later with Tk. Extract the source archive, keep the `tools` folder intact, and open PowerShell in the folder containing `build_windows.py`.
 
 ```powershell
+# Skip the first command if .venv already exists
+python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
 .\.venv\Scripts\python.exe -m unittest -v
 .\.venv\Scripts\python.exe build_windows.py
 ```
 
-The build creates `dist/MirrorDesk-win64.zip`. The tests use simulated devices. Before sharing logs in an issue, remove device serial numbers, network addresses and pairing codes.
+Extract the entire `dist/MirrorDesk-win64.zip` and launch `MirrorDesk\MirrorDesk.exe` to verify the build. To run it on another PC, copy the whole ZIP. The target PC doesn't need Python.
 
 MirrorDesk bundles [scrcpy v4.1](https://github.com/Genymobile/scrcpy/releases/tag/v4.1). See its [upstream license](tools/scrcpy/scrcpy-win64-v4.1/LICENSE.txt).
 

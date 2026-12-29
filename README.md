@@ -40,19 +40,18 @@ python -m venv .venv
 | 切换中文输入方式 | 在「设置 → 键盘与鼠标」选择「手机输入法选字」或「电脑输入法选字」，重新投屏后生效。电脑选字会覆盖手机剪贴板 |
 | 截图或录屏 | 点「截图」进入编辑器，按 `Ctrl+S` 保存。点「录制」开始录屏，再点一次停止并保存 |
 
-<details>
-<summary>测试与打包</summary>
+## 自行打包 Windows 便携版
 
-在项目目录打开 PowerShell，依次安装打包依赖、运行测试并生成便携包。
+在 Windows 10 / 11 x64 上安装带 Tk 的 64 位 Python 3.10 或更高版本。解压[源码 ZIP](https://github.com/shuipashui/MirrorDesk/archive/refs/heads/main.zip)，保留 `tools` 目录，在 `build_windows.py` 所在目录打开 PowerShell。
 
 ```powershell
+# 已有 .venv 时跳过第一行
+python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
 .\.venv\Scripts\python.exe -m unittest
 .\.venv\Scripts\python.exe build_windows.py
 ```
 
-输出文件为 `dist/MirrorDesk-win64.zip`。
-
-</details>
+打包成功后，完整解压 **`dist/MirrorDesk-win64.zip`**，双击 `MirrorDesk\MirrorDesk.exe` 验证启动。换电脑使用时复制整个 ZIP，目标电脑无需安装 Python。
 
 基于 [scrcpy 4.1](https://github.com/Genymobile/scrcpy/releases/tag/v4.1)（[许可证](tools/scrcpy/scrcpy-win64-v4.1/LICENSE.txt)）。[中文直输修改说明](direct_input/README.md) · 感谢 [QtScrcpy](https://github.com/barry-ran/QtScrcpy) 和 [sndcpy](https://github.com/rom1v/sndcpy)。
