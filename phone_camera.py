@@ -12,6 +12,7 @@ import tkinter as tk
 from tkinter import ttk
 import uuid
 import mirror_window as mw
+from PIL import Image
 
 TOOLS = Path(__file__).resolve().parent / "tools" / "scrcpy" / "scrcpy-win64-v4.1"
 CAMERAS = {"后置": "back", "前置": "front"}
@@ -73,13 +74,13 @@ class Output:
         ct.c_uint64.from_address(self.addr + 40).value = round(10_000_000 / fps)
 
     def send(self, frame):
-        if not self.addr or frame.shape != self.shape or frame.nbytes != self.size or not frame.flags.c_contiguous:
+        if not self.addr or frame.shape != self.shape or frame.nbytes != self.size or not frame.c_contiguous or frame.readonly:
             raise ValueError("虚拟摄像头帧尺寸异常")
         seq = (self.header[0] + 1) & 0xffffffff
         self.header[0] = seq
         dest = self.addr + self.offsets[seq % 3]
         ct.c_uint64.from_address(dest).value = time.monotonic_ns()
-        ct.memmove(dest + 32, frame.ctypes.data, self.size)
+        ct.memmove(dest + 32, ct.byref(ct.c_ubyte.from_buffer(frame)), self.size)
         self.header[1] = seq
         self.header[2] = 2
 
@@ -153,28 +154,55 @@ class Decoder:
 
     @staticmethod
     def nv12(frame):
-        import numpy as np
         w, h = frame.width, frame.height
         if frame.format not in (0, 12) or min(w, h) < 2 or max(w, h) > 4096 or (w | h) & 1:
             raise RuntimeError("视频格式不支持，请改用 720p")
-        out = np.empty((h*3//2, w), dtype=np.uint8)
-        for i, dst in enumerate((out[:h], out[h:, ::2], out[h:, 1::2])):
+        out = bytearray(w*h*3//2)
+        for i in range(3):
+            width, height = (w, h) if i == 0 else (w//2, h//2)
             stride = frame.stride[i]
-            if not frame.data[i] or not dst.shape[1] <= stride <= 16384:
+            if not frame.data[i] or not width <= stride <= 16384:
                 raise RuntimeError("摄像头视频平面无效")
-            buf = (ct.c_ubyte * (dst.shape[0]*stride)).from_address(frame.data[i])
-            dst[:] = np.frombuffer(buf, dtype=np.uint8).reshape(-1, stride)[:, :dst.shape[1]]
-        return out
+            if i == 0 and stride == w:
+                ct.memmove(ct.byref(ct.c_ubyte.from_buffer(out)), frame.data[i], w*h)
+                continue
+            # FFmpeg may pad each row. Strip that padding in the native raw decoder.
+            buf = (ct.c_ubyte * ((height-1)*stride+width)).from_address(frame.data[i])
+            plane = Image.frombytes("L", (width, height), buf, "raw", "L", stride, 1)
+            if i == 0:
+                out[:w*h] = plane.tobytes()
+            else:
+                out[w*h+i-1::2] = plane.tobytes()
+        return memoryview(out).cast("B", (h*3//2, w))
+
+
+def nv12_planes(frame):
+    rows, w = frame.shape
+    h = rows*2//3
+    data = frame.cast("B")
+    y = Image.frombuffer("L", (w, h), data[:w*h], "raw", "L", 0, 1)
+    uv = bytes(data[w*h:])
+    return y, Image.frombytes("L", (w//2, h//2), uv[::2]), Image.frombytes("L", (w//2, h//2), uv[1::2])
 
 
 def mirror_nv12(frame):
-    # Reverse pixels in the luma plane and pairs in the interleaved UV plane.
-    height = frame.shape[0] * 2 // 3
-    mirrored = frame.copy()
-    mirrored[:height] = frame[:height, ::-1]
-    mirrored[height:, ::2] = frame[height:, -2::-2]
-    mirrored[height:, 1::2] = frame[height:, -1::-2]
-    return mirrored
+    y, u, v = (plane.transpose(Image.Transpose.FLIP_LEFT_RIGHT) for plane in nv12_planes(frame))
+    size = y.width*y.height
+    out = bytearray(frame.nbytes)
+    out[:size] = y.tobytes()
+    out[size::2], out[size+1::2] = u.tobytes(), v.tobytes()
+    return memoryview(out).cast("B", frame.shape)
+
+
+def preview_pixels(frame):
+    y, u, v = nv12_planes(frame)
+    scale = min(416/y.width, 234/y.height)
+    size = max(1, round(y.width*scale)), max(1, round(y.height*scale))
+    # Only convert the preview, leaving the OBS stream in native NV12.
+    luma = y.resize(size).point(lambda p: (p-16)*255/219)
+    chroma = [plane.resize(size).point(lambda p: (p-128)*255/224+128) for plane in (u, v)]
+    rgb = Image.merge("YCbCr", (luma, *chroma)).convert("RGB")
+    return f"P6\n{rgb.width} {rgb.height}\n255\n".encode() + rgb.tobytes()
 
 
 def preview_command(client, serial, facing, size, fps=None, mirror=False):
@@ -286,7 +314,6 @@ class Session:
     def stream(self):
         if not has_driver():
             raise RuntimeError("未检测到 OBS Virtual Camera，请安装 OBS Studio")
-        import cv2
         decoder = Decoder()
         port = output = None
         ident = f"{uuid.uuid4().int & 0x7fffffff:08x}"
@@ -322,10 +349,7 @@ class Session:
                         now = time.monotonic()
                         if now-last >= .1:
                             last = now
-                            scale = min(416/w, 234/h)
-                            rgb = cv2.cvtColor(frame, cv2.COLOR_YUV2RGB_NV12)
-                            image = cv2.resize(rgb, (round(w*scale), round(h*scale)))
-                            self.thumbnail = f"P6\n{image.shape[1]} {image.shape[0]}\n255\n".encode()+image.tobytes()
+                            self.thumbnail = preview_pixels(frame)
         finally:
             if output:
                 output.close()

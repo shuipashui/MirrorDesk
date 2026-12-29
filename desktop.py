@@ -129,6 +129,17 @@ class Desktop:
                   lightcolor=[("disabled", "#f5f6f8"), ("active", hover)],
                   darkcolor=[("disabled", "#f5f6f8"), ("active", hover)])
 
+        # Text and icon choices retain native radio-button focus and key handling.
+        for name, paper, pad in [("Nav", SOFT, (12, 11)), ("Edit", WHITE, (9, 8)),
+                                 ("Weight", SOFT, (8, 5))]:
+            style = name + ".TRadiobutton"
+            s.layout(style, [("Radiobutton.padding", {"children": [
+                ("Radiobutton.focus", {"children": [("Radiobutton.label", {"sticky": "w"})]})
+            ]})])
+            s.configure(style, background=paper, foreground=SLATE, padding=tuple(map(p, pad)))
+            s.map(style, background=[("selected", "#dce9ff"), ("active", "#edf3ff")],
+                  foreground=[("selected", "#174bc7"), ("active", BLUE)])
+
     def build_ui(self):
         p = self.px
         self.configure(bg=SOFT)
@@ -479,76 +490,147 @@ class Desktop:
         self.status.configure(text="控制设置已保存，下次投屏生效")
 
     def open_settings(self):
-        body = self.dialog_body("设置")
-        if body is None:
+        win = self.new_dialog("设置")
+        if win is None:
             return
         p = self.px
-        def divider():
-            tk.Frame(body, bg=LINE, height=1).pack(fill="x", pady=p(12))
+        win.title("设置")
+        win.transient(self)
+        win.resizable(False, False)
+        win.bind("<Escape>", lambda _: win.destroy())
+        nav = tk.Frame(win, bg=SOFT, padx=p(10), pady=p(18))
+        nav.pack(side="left", fill="y")
+        tk.Label(nav, text="设置", font=(FONT, 16, "bold"), bg=SOFT, fg=INK).pack(
+            anchor="w", padx=p(10), pady=(0, p(20)))
+        tk.Frame(win, bg=LINE, width=1).pack(side="left", fill="y")
+        body = ttk.Frame(win, padding=(p(24), p(18)))
+        body.pack(side="left", fill="both", expand=True)
+        footer = ttk.Frame(body)
+        footer.pack(side="bottom", fill="x", pady=(p(14), 0))
+        done = self.make_button(footer, "完成", win.destroy, style="Primary.TButton")
+        done.configure(width=7)
+        done.pack(side="right")
+        note = ttk.Label(footer, style="Sub.TLabel")
+        note.pack(side="left")
+        view = tk.Canvas(body, bg=WHITE, width=p(360), highlightthickness=0)
+        scroll = ttk.Scrollbar(body, command=view.yview)
+        view.configure(yscrollcommand=scroll.set)
+        view.pack(fill="both", expand=True)
+        stack = ttk.Frame(view)
+        slot = view.create_window(0, 0, anchor="nw", window=stack)
+        stack.columnconfigure(0, weight=1)
 
-        def section(title):
-            header = ttk.Frame(body)
-            header.pack(fill="x")
-            tk.Frame(header, bg=BLUE, width=p(3), height=p(14)).pack(side="left", padx=(0, p(7)))
-            ttk.Label(header, text=title, style="Section.TLabel").pack(side="left")
-            return header
+        def arrange(event=None):
+            height = stack.winfo_reqheight()
+            view.itemconfigure(slot, width=view.winfo_width())
+            view.configure(scrollregion=(0, 0, view.winfo_width(), height))
+            if height > view.winfo_height():
+                scroll.pack(side="right", fill="y", before=view)
+            else:
+                scroll.pack_forget()
 
-        keyboard = section("投屏键盘直输")
-        ttk.Label(keyboard, text="键鼠设置在重新投屏后生效", style="Sub.TLabel").pack(side="right")
-        modes = ttk.Frame(body)
-        modes.pack(fill="x", pady=(p(9), 0))
-        width = min(p(560), body.winfo_screenwidth() - p(30))
-        hint = ttk.Label(body, style="Sub.TLabel", anchor="w", wraplength=width - 2*p(20) - 6)
-        def describe():
-            note = {
-                "pc": "使用 Windows 输入法选字，粘贴中文会覆盖手机剪贴板。",
-                "phone": "请在手机输入法设置中开启实体键盘中文输入。",
-                "keys": "直接发送按键，适合游戏和长按操作。",
-            }[self.keyboard_mode.get()]
-            if self.keyboard_mode.get() == "pc" and not self.direct_client().is_file():
-                note = "缺少 scrcpy-direct.exe，请重新解压完整便携包。"
-            hint.configure(text=note)
+        view.bind("<Configure>", arrange)
+        stack.bind("<Configure>", arrange)
+        win.bind("<MouseWheel>", lambda e: view.yview_scroll(-1 if e.delta > 0 else 1, "units"))
+        section = tk.StringVar(win)
+
+        def page(name, symbol, title, hint):
+            panel = ttk.Frame(stack)
+            panel.grid(row=0, column=0, sticky="nsew")
+            ttk.Label(panel, text=title, style="Section.TLabel").pack(anchor="w", pady=(p(4), p(12)))
+
+            def show():
+                for child in stack.grid_slaves():
+                    child.grid_remove()
+                panel.grid()
+                view.yview_moveto(0)
+                note.configure(text=hint)
+
+            tab = ttk.Radiobutton(nav, text="  " + name, image=icon(self, symbol, p(19), BLUE, SOFT),
+                                  compound="left", variable=section, value=name, cursor="hand2",
+                                  style="Nav.TRadiobutton", command=show)
+            tab.pack(fill="x", pady=p(2))
+            return panel, tab
+
+        def divider(panel):
+            tk.Frame(panel, bg=LINE, height=1).pack(fill="x", pady=p(14))
+
+        def action(panel, label, detail, command, symbol):
+            row = ttk.Frame(panel)
+            row.pack(fill="x", pady=p(5))
+            ttk.Label(row, image=icon(self, symbol, p(22))).pack(side="left", padx=(0, p(10)))
+            button = self.make_button(row, label, command, style="Soft.TButton")
+            button.configure(width=12)
+            button.pack(side="right")
+            ttk.Label(row, text=detail, style="Sub.TLabel", wraplength=p(256)).pack(side="left")
+
+        inputs, first = page("键盘与鼠标", "keyboard", "投屏键盘直输", "更改自动保存，重新投屏后生效")
+        descriptions = {
+            "phone": "在手机上选字，需开启实体键盘中文输入。",
+            "pc": "用电脑输入法选字，粘贴时会覆盖手机剪贴板。",
+            "keys": "直接发送按键，适合游戏和长按操作。",
+        }
+        if not self.direct_client().is_file():
+            descriptions["pc"] = "缺少 scrcpy-direct.exe，请重新解压完整便携包。"
+        choices = {}
+
+        def highlight():
+            for mode, (card, radio, detail) in choices.items():
+                active = self.keyboard_mode.get() == mode
+                paper = "#eff5ff" if active else WHITE
+                card.configure(bg=paper, highlightbackground=BLUE if active else LINE)
+                marker = icon(self, "record" if active else "home", p(18), BLUE if active else SLATE, paper)
+                radio.configure(bg=paper, activebackground=paper, fg=BLUE if active else INK, image=marker)
+                detail.configure(bg=paper)
+
         def choose():
+            highlight()
             self.save_controls()
-            describe()
-        for i, (mode, label) in enumerate(KEYBOARD_MODES.items()):
-            modes.columnconfigure(i, weight=1, uniform="keyboard")
-            tk.Radiobutton(modes, text=label, value=mode, variable=self.keyboard_mode,
-                           indicatoron=False, relief="flat", offrelief="flat", bd=0, pady=p(8),
-                           fg=INK, bg=SOFT, selectcolor="#d9e7ff", activebackground="#e1ebff",
-                           cursor="hand2", command=choose).grid(
-                               row=0, column=i, sticky="ew", padx=(p(4) if i else 0, 0))
-        describe()
-        hint.pack(fill="x", pady=(p(7), 0))
-        divider()
-        mouse = ttk.Combobox(section("鼠标控制"), textvariable=self.control_mode, state="readonly",
+
+        for mode, label in KEYBOARD_MODES.items():
+            card = tk.Frame(inputs, highlightthickness=1, padx=p(10), pady=p(5), cursor="hand2")
+            card.pack(fill="x", pady=(0, p(6)))
+            radio = tk.Radiobutton(card, text=" " + label, value=mode, variable=self.keyboard_mode,
+                                   indicatoron=False, compound="left", selectcolor="#eff5ff", relief="flat",
+                                   font=(FONT, 10, "bold"), cursor="hand2", command=choose,
+                                   bd=0, activeforeground=BLUE)
+            radio.pack(anchor="w")
+            detail = tk.Label(card, text=descriptions[mode], fg=SLATE, font=(FONT, 9), anchor="w")
+            detail.pack(fill="x", padx=(p(20), 0))
+            for widget in (card, detail):
+                widget.bind("<Button-1>", lambda _, button=radio: button.invoke())
+            choices[mode] = card, radio, detail
+        highlight()
+        divider(inputs)
+        row = ttk.Frame(inputs)
+        row.pack(fill="x")
+        ttk.Label(row, text="鼠标控制", style="Section.TLabel").pack(side="left")
+        mouse = ttk.Combobox(row, textvariable=self.control_mode, state="readonly", width=17,
                              values=["系统 API（默认）", "HID 兼容模式"])
         mouse.pack(side="right")
         mouse.bind("<<ComboboxSelected>>", lambda _: self.save_controls())
-        ttk.Label(body, text="鼠标无法操作手机时，可切换到 HID 兼容模式。", style="Sub.TLabel").pack(
-            anchor="w", pady=(p(5), 0))
-        divider()
-        section("投屏窗口")
-        window_controls = ttk.Frame(body)
-        window_controls.pack(fill="x", pady=(p(5), 0))
-        Switch(window_controls, "F4 最小化和恢复投屏", self.f4_enabled,
-               self.projection_keys.configure).pack(side="left")
-        self.make_button(window_controls, "迷你悬浮窗设置", self.mini_settings,
-                         style="Soft.TButton").pack(side="right")
-        ttk.Label(body, textvariable=self.f4_note,
-                  style="Sub.TLabel").pack(anchor="w")
-        row = ttk.Frame(body)
-        divider()
-        row.pack(fill="x")
-        for label, fn in [("快捷键", self.open_shortcut_settings), ("录制设置", self.open_recording_settings),
-                          ("控制诊断", self.diagnose_control),
-                          ("工具路径", self.choose_tools)]:
-            self.make_button(row, label, fn).pack(side="left", padx=(0, 7))
-        self.make_button(row, "完成", body.master.destroy, style="Primary.TButton").pack(side="right")
-        self.center_window(body.master, width=560)
-        # Let Tk adjust height when hints wrap at a different display scaling.
-        body.master.minsize(width, 1)
-        body.master.geometry("")
+        ttk.Label(inputs, text="鼠标无法操作手机时，可切换到 HID 兼容模式。", style="Sub.TLabel").pack(
+            anchor="w", pady=(p(6), 0))
+
+        windows, _ = page("窗口与快捷键", "mini", "投屏窗口", "F4 开关即时生效")
+        Switch(windows, "F4 最小化和恢复投屏", self.f4_enabled, self.projection_keys.configure).pack(anchor="w")
+        ttk.Label(windows, textvariable=self.f4_note, style="Sub.TLabel", wraplength=p(370)).pack(
+            anchor="w", pady=p(6))
+        divider(windows)
+        action(windows, "迷你悬浮窗设置", "调整尺寸、置顶、透明度和贴靠位置", self.mini_settings, "mini")
+        divider(windows)
+        action(windows, "快捷键", "自定义投屏、录制和窗口操作按键", self.open_shortcut_settings, "keyboard")
+
+        tools, _ = page("录制与工具", "tools", "录制与工具", "")
+        action(tools, "录制设置", "选择视频格式、声音和录制时长", self.open_recording_settings, "record")
+        divider(tools)
+        action(tools, "控制诊断", "检查已连接设备的控制状态", self.diagnose_control, "info")
+        divider(tools)
+        action(tools, "工具路径", "手动选择 ADB 和 scrcpy 程序", self.choose_tools, "folder")
+        first.invoke()
+        win.update_idletasks()
+        view.configure(height=max(p(300), stack.winfo_reqheight()))
+        self.center_window(win, width=628)
 
     def device_hover(self, event):
         row = self.tree.identify_row(event.y)

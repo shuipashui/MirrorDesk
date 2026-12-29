@@ -13,20 +13,22 @@ def credentials():
     return "studio-" + secrets.token_hex(5), secrets.token_hex(12)
 
 
+def read_qr(image):
+    import zxingcpp
+    result = zxingcpp.read_barcode(image.convert("L"), formats=zxingcpp.QRCode)
+    return result.text if result else ""
+
+
 def qr_pixels(service, password):
-    import cv2
+    from PIL import Image
+    import zxingcpp
     payload = f"WIFI:T:ADB;S:{service};P:{password};;"
-    # Some masks are hard for a detector to locate. Keep the same payload.
-    detector = cv2.QRCodeDetector()
-    for level in (0, 1, 2, 3):
-        params = cv2.QRCodeEncoder_Params()
-        params.correction_level = level
-        image = cv2.QRCodeEncoder_create(params).encode(payload)
-        bordered = cv2.copyMakeBorder(image, 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=255)
-        preview = cv2.resize(bordered, None, fx=7, fy=7, interpolation=cv2.INTER_NEAREST)
-        if detector.detectAndDecode(preview)[0] == payload:
-            return bordered
-    raise ValueError("二维码自检失败，请刷新")
+    code = zxingcpp.create_barcode(payload, zxingcpp.QRCode)
+    pixels = zxingcpp.write_barcode_to_image(code, scale=1, add_quiet_zones=True)
+    image = Image.frombytes("L", memoryview(pixels).shape[::-1], bytes(pixels))
+    if read_qr(image) != payload:
+        raise ValueError("二维码自检失败，请刷新")
+    return image
 
 
 def services(output, kind):
@@ -130,7 +132,7 @@ def show(app, connect):
         service, password = credentials()
         try:
             pixels = qr_pixels(service, password)
-            n = len(pixels)
+            n = pixels.width
             ppm = f"P5\n{n} {n}\n255\n".encode() + pixels.tobytes()
             img = tk.PhotoImage(master=win, data=ppm, format="PPM")
             code.image = img.zoom(max(1, p(245)//n))

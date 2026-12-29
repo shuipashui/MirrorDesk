@@ -7,8 +7,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
-import cv2
-import numpy as np
+from PIL import Image
 import app
 import shot_editor
 import wireless_qr
@@ -19,8 +18,7 @@ class Pairing(unittest.TestCase):
         service, password = wireless_qr.credentials()
         self.assertNotEqual((service, password), wireless_qr.credentials())
         img = wireless_qr.qr_pixels(service, password)
-        payload = cv2.QRCodeDetector().detectAndDecode(
-            cv2.resize(img, None, fx=7, fy=7, interpolation=cv2.INTER_NEAREST))[0]
+        payload = wireless_qr.read_qr(img.resize((img.width*7, img.height*7), Image.Resampling.NEAREST))
         self.assertEqual(payload, f"WIFI:T:ADB;S:{service};P:{password};;")
 
     def test_qr_pairs_only_matching_instance_and_host(self):
@@ -162,7 +160,7 @@ class CaptureTests(unittest.TestCase):
             path.write_bytes(b"original")
             for success in (True, False):
                 workers = []
-                png = cv2.imencode(".png", np.zeros((10, 20, 3), dtype=np.uint8))[1].tobytes()
+                png = shot_editor.encode(Image.new("RGB", (20, 10)))
                 with patch.object(app.threading, "Thread", side_effect=lambda target, **kw: Mock(
                         start=lambda: workers.append(target))), \
                         patch.object(app.subprocess, "run", return_value=Mock(
@@ -196,7 +194,7 @@ class CaptureTests(unittest.TestCase):
     def test_right_click_takes_fresh_screenshot_and_opens_editor(self):
         w = self.ui
         w.last_capture = ("old.png", b"old")
-        png = cv2.imencode(".png", np.zeros((10, 20, 3), dtype=np.uint8))[1].tobytes()
+        png = shot_editor.encode(Image.new("RGB", (20, 10)))
         with patch.object(app.filedialog, "asksaveasfilename") as save, \
                 patch.object(app.subprocess, "run", return_value=Mock(returncode=0, stdout=png)) as run, \
                 patch.object(shot_editor, "put_clipboard", return_value=True) as copy, \
@@ -234,11 +232,52 @@ class CaptureTests(unittest.TestCase):
             finally:
                 w.keyboard_window.destroy()
 
+    def test_editor_zoom_pan_cancel_and_history(self):
+        w = self.ui
+        original = Image.new("RGB", (800, 1600))
+        data = shot_editor.encode(original)
+        win = w.new_dialog("zoom-test")
+        self.addCleanup(win.destroy)
+        ed = shot_editor.Editor(w, win, "test.png", data)
+        w.update()
+        center = SimpleNamespace(x=ed.canvas.winfo_width()//2, y=ed.canvas.winfo_height()//2)
+        end = SimpleNamespace(x=center.x+45, y=center.y+60)
+        ed.magnify(3, center)
+        self.assertAlmostEqual(ed.point(center)[1], 800, delta=2)
+        ed.start_pan(center)
+        ed.move_pan(end)
+        ed.end_pan(end)
+        self.assertLess(ed.point(center)[1], 800)
+        self.assertEqual(ed.image, original)
+        ed.start(center)
+        ed.move(end)
+        ed.cancel()
+        ed.end(end)
+        self.assertFalse(ed.ops)
+        ed.start(center)
+        a, b = ed.point(center), ed.point(end)
+        ed.end(end)
+        shape = (b[1]-a[1]+1, b[0]-a[0]+1)
+        self.assertEqual(ed.image.size, shape[::-1])
+        self.assertEqual(ed.zoom, 1)
+        ed.undo()
+        ed.redo()
+        self.assertEqual(ed.image.size, shape[::-1])
+        ed.undo()
+        ed.tool.set("箭头")
+        w.update()
+        self.assertTrue(ed.palette.winfo_ismapped())
+        ed.start(center)
+        ed.end(end)
+        self.assertFalse(ed.future)
+        self.assertEqual(ed.image.size, original.size)
+
     def test_editor_uses_source_pixels_and_undo(self):
         w = self.ui
-        image = np.zeros((500, 320, 3), dtype=np.uint8)
-        image[::2] = 255
-        data = cv2.imencode(".png", image)[1].tobytes()
+        image = Image.new("RGB", (320, 500))
+        for y in range(0, 500, 2):
+            image.paste("white", (0, y, 320, y+1))
+        data = shot_editor.encode(image)
         win = w.new_dialog("edit-test")
         try:
             ed = shot_editor.Editor(w, win, "test.png", data)
@@ -250,9 +289,9 @@ class CaptureTests(unittest.TestCase):
                 end = SimpleNamespace(x=ed.x+80, y=ed.y+120)
                 ed.move(end)
                 ed.end(end)
-                self.assertFalse(np.array_equal(image, ed.image))
+                self.assertNotEqual(image, ed.image)
                 ed.undo()
-                self.assertTrue(np.array_equal(image, ed.image))
+                self.assertEqual(image, ed.image)
             with patch.object(shot_editor, "put_clipboard", return_value=True) as clip:
                 ed.copy()
                 clip.assert_called_once()

@@ -77,7 +77,7 @@ class WebView:
             _, (x0, y0, x1, y1) = mw.window_bounds(hwnd)
             width, height = min(p(1070), x1-x0-p(24)), min(p(715), y1-y0-p(54))
             win.geometry(f"{width}x{height}+{x0+(x1-x0-width)//2}+{y0+p(32)}")
-            win.minsize(min(width, p(740)), min(height, p(440)))
+            win.minsize(min(width, p(600)), min(height, p(360)))
             header = tk.Frame(win)
             header.pack(fill="x")
             self.compact_header = False
@@ -118,6 +118,7 @@ class WebView:
             self.address = tk.Label(nav, anchor="w", bg="#f0f4f9", fg="#41516a", padx=p(14), pady=p(4),
                                     font=("Microsoft YaHei UI", 9))
             self.address.pack(side="left", fill="x", expand=True, padx=p(8))
+            self.address.bind("<Configure>", lambda _: self.update_address())
             ttk.Separator(win).pack(fill="x")
             self.build_toolbar()
             self.page = view = HtmlFrame(win, messages_enabled=False, javascript_enabled=False, selection_enabled=False,
@@ -307,13 +308,9 @@ class WebView:
                 crop = vars(proc).get("active_crop")
                 if crop:
                     cw, ch, x, y = map(int, crop.split(":"))
-                    raw = self.app.scroll_command(serial, "dumpsys input | grep -m1 SurfaceOrientation")
-                    rotation = re.search(r"SurfaceOrientation:\s*([0-3])", raw)
-                    turn = int(rotation[1]) if rotation else 0
-                    sx, sy = x+cw//2, y+ch//2
-                    a, b = self.scroll_size
-                    cx, cy = [(sx, sy), (sy, a-sx), (a-sx, b-sy), (b-sy, sx)][turn]
-                    h = cw if turn % 2 else ch
+                    if self.app.read_crop_rotation(serial) % 2:
+                        cw, ch, x, y = ch, cw, y, x
+                    cx, cy, h = x+cw//2, y+ch//2, ch
                 distance = round(h * min(.28, .09 * max(1, abs(delta)/120)))
                 offset = distance if delta > 0 else -distance
                 if self.closed or proc.poll() is not None or self.app.processes.get(serial) is not proc:
@@ -405,16 +402,19 @@ class WebView:
           #article {{ padding:{p(26)}px {p(32)}px; }}
           #sample {{ width:1px; padding:0; background:white; text-align:right; }}
           .tag {{color:#2464cd; font-size:{p(13)}px; font-weight:bold;}}
-          h1 {{font-size:{p(26)}px; margin:{p(12)}px 0; }}
-          h2 {{font-size:{p(17)}px; margin:{p(23)}px 0 {p(6)}px; }}
-          p {{color:#496079; margin:0; line-height:1.75; }}
+          h1 {{font-size:1.62em; margin:.45em 0; }}
+          h2 {{font-size:1.14em; margin:1.15em 0 .32em; }}
+          p {{color:#496079; margin:0; line-height:1.65; }}
         </style></head><body><table><tr><td id="article"></td>
         <td id="sample"><span id="preview" allowscrolling="false"></span></td></tr></table></body></html>"""
 
     def build_toolbar(self):
         app, p = self.app, self.app.px
-        self.bar = bar = tk.Frame(self.window, bg="white", padx=p(7), pady=p(12))
+        self.bar = bar = tk.Frame(self.window, bg="white")
         bar.pack(side="right", fill="y")
+        bar.grid_propagate(False)
+        self.bar_columns = self.article_size = None
+        bar.bind("<Configure>", lambda event: self.layout_toolbar(event.height))
         for i, (symbol, caption, _) in enumerate(app.sidebar.actions):
             if symbol == "full":
                 continue
@@ -437,7 +437,24 @@ class WebView:
         self.add_button(bar, "phone", "完整画面 / 隐藏上下边缘", self.toggle_fit)
         if vars(self.video.process).get("active_crop"):
             self.add_button(bar, "full", "恢复完整界面", lambda: app.restore_full_view(self.video.process))
+        self.layout_toolbar(self.app.px(500))
         self.sync_record_button()
+
+    def layout_toolbar(self, height):
+        # Split into two columns before the bottom actions lose their hit area.
+        p = self.app.px
+        count = len(self.toolbar_buttons)
+        columns = 2 if height < p(28 * count + 8) else 1
+        if columns == self.bar_columns:
+            return
+        self.bar_columns = columns
+        self.bar.configure(width=p(44 if columns == 1 else 72), pady=p(4))
+        rows = (count + columns - 1) // columns
+        for col in range(2):
+            self.bar.columnconfigure(col, weight=int(col < columns))
+        for i, button in enumerate(self.toolbar_buttons):
+            self.bar.rowconfigure(i, weight=int(i < rows), uniform="action" if i < rows else "")
+            button.grid(row=i % rows, column=i // rows, sticky="nsew")
 
     def power_down(self, event):
         self.power_started = time.monotonic()
@@ -460,7 +477,6 @@ class WebView:
         p = self.app.px
         button = self.app.make_button(bar, "", command, tooltip=hint, style="Link.TButton")
         button.configure(image=icon(self.app, symbol, p(18), "#526988"), cursor="hand2", padding=p(4))
-        button.pack(fill="both", expand=True)
         button.symbol = symbol
         self.toolbar_buttons.append(button)
 
@@ -489,12 +505,20 @@ class WebView:
         name, title, intro, sections = ARTICLES[index]
         for i, btn in enumerate(self.links):
             btn.configure(bg=self.background if i == index else self.tab_color)
-        self.address.configure(text="本地文档    /    设计指南    /    " + name)
+        self.update_address()
         text = f'<div class="tag">DESIGN NOTES　 /　0{index+1}</div><h1>{title}</h1><p>{intro}</p>'
         for i, (heading, paragraph) in enumerate(sections, 1):
             text += f'<h2>{i}. {heading}</h2><p>{paragraph}</p>'
         self.page.document.getElementById("article").innerHTML = text
         self.page.yview_moveto(0)
+
+    def update_address(self):
+        width = self.address.winfo_width()
+        name = ARTICLES[self.index][0]
+        text = "本地文档    /    设计指南    /    " + name if width >= self.app.px(246) else (
+            name if width >= self.app.px(100) else "")
+        if self.address.cget("text") != text:
+            self.address.configure(text=text)
 
     def resize(self, width, height):
         # Restoring the saved side can run while the withdrawn window is 1x1.
@@ -505,7 +529,7 @@ class WebView:
         ratio = self.video.ratio
         # The address is packed last and can shrink while all controls stay visible.
         controls_width = self.tabs.winfo_reqwidth() + self.nav.winfo_reqwidth() - self.address.winfo_reqwidth()
-        compact = self.window.state() == "zoomed" and width >= controls_width
+        compact = width >= controls_width + p(16)
         if compact != self.compact_header:
             self.compact_header = compact
             self.tabs.pack_configure(side="left" if compact else "top", fill="y" if compact else "x")
@@ -522,7 +546,25 @@ class WebView:
         # Fit portrait video to the available height unless the user moved the divider.
         fit_width = pane_height * ratio / visible + handle + p(64)
         fraction = self.split or (.53 if ratio > 1 else max(.34, min(.72, fit_width/max(1, available))))
-        pane_width = max(handle+p(60), min(round(available*fraction), available-p(200)))
+        # Clamp the displayed split only, so a large-screen preference survives
+        # a narrow window or a move to a smaller laptop.
+        article_min = min(p(320), round(available * .48))
+        pane_width = min(max(p(144), round(available*fraction)), max(handle+2, available-article_min))
+        # Use the outer frame for breakpoints. The inner width changes when
+        # reflow shows a scrollbar and could otherwise toggle the font repeatedly.
+        frame_width = max(available, self.page.winfo_width())
+        article_width = max(frame_width * (1-fraction), min(p(320), frame_width*.48))
+        if article_width < p(410) or pane_height < p(370):
+            size = (14, 14, 16)
+        elif article_width >= p(800) and pane_height >= p(570):
+            size = (17, 34, 48)
+        else:
+            size = (15, 24, 28)
+        if size != self.article_size:
+            self.article_size = size
+            font, vertical, horizontal = map(p, size)
+            self.page.document.getElementById("article").setAttribute(
+                "style", f"font-size:{font}px; padding:{vertical}px {horizontal}px")
         # Leave usable touch strips even when the phone fills its column.
         maxwidth = pane_width - handle - min(p(64), round(pane_width * .30))
         h = max(1, min(pane_height/visible, maxwidth / ratio))

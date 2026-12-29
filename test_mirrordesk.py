@@ -467,6 +467,34 @@ class DesktopTests(unittest.TestCase):
         w.set_action_busy("screenshot", False)
         self.assertTrue(w.capture_action.instate(["!disabled"]))
 
+    def test_settings_navigation_and_save(self):
+        w = self.ui
+        w.open_settings()
+        win = w.dialogs["设置"]
+        self.addCleanup(win.destroy)
+        self.addCleanup(w.keyboard_mode.set, w.keyboard_mode.get())
+
+        def widgets(parent):
+            for child in parent.winfo_children():
+                yield child
+                yield from widgets(child)
+
+        def find(label):
+            w.update()
+            return next(item for item in widgets(win) if item.winfo_ismapped()
+                        and "text" in item.keys() and item.cget("text").strip() == label)
+
+        with patch.dict(w.config_data), patch.object(w, "save_config") as save:
+            find("电脑输入法选字").invoke()
+            self.assertEqual(w.config_data["direct_keyboard"], "pc")
+            save.assert_called_once()
+            for tab, action in [("窗口与快捷键", "快捷键"), ("录制与工具", "工具路径"),
+                                ("键盘与鼠标", "手机输入法选字")]:
+                find(tab).invoke()
+                self.assertGreater(find(action).winfo_width(), 1)
+                done = find("完成")
+                self.assertGreaterEqual(done.winfo_height(), done.winfo_reqheight())
+
     def test_settings_reuses_and_restores_window(self):
         w = self.ui
         w.open_settings()
@@ -794,12 +822,12 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(web_view.mini_bounds(work, 2, saved), (-900,120,360,188))
 
     def test_video_region_ignores_static_ui(self):
-        import numpy as np
-        first = np.zeros((800, 400, 3), dtype=np.uint8)
+        from PIL import Image
+        first = Image.new("RGB", (400, 800))
         second = first.copy()
-        second[20:30, 20:40] = 255
+        second.paste("white", (20, 20, 40, 30))
         self.assertIsNone(app.shot_editor.video_region(first, second))
-        second[120:345, :] = 160
+        second.paste((160, 160, 160), (0, 120, 400, 345))
         x,y,r,b = app.shot_editor.video_region(first, second)
         self.assertEqual((x,r), (0,400))
         self.assertLessEqual(abs(y-120)+abs(b-345), 2)
@@ -828,11 +856,77 @@ class DesktopTests(unittest.TestCase):
     def test_region_projection_only(self):
         w = self.ui
         self.assertIsNone(w.crop_bounds([0, 0, 20, 20], 100, 200, 0))
-        self.assertEqual(w.crop_bounds([300, 200, 100, 60], 600, 400, 1), "140:200:200:100")
+        self.assertEqual(w.crop_bounds([300, 200, 100, 60], 600, 400, 1), "140:200:60:100")
         with patch.dict(w.crops, {self.phone.serial: "200:400:0:0"}):
             self.assertIn("200:400:0:0", w.build_command(self.phone))
             self.assertNotIn("--crop", w.build_command(self.wifi))
             self.assertNotIn("--crop", w.build_command(self.phone, RecordingSettings("a.mp4","mp4",30,False)))
+
+    def test_landscape_crop_android17_and_tablet(self):
+        w = self.ui
+        info = "Physical size: 1200x2608\n    mCurrentOrientation=1"
+        self.assertEqual(w.crop_rotation(info), 1)
+        for raw in (info, "Physical size: 1200x2608", "SurfaceOrientation: 3",
+                    "Physical size: 1440x3120\nOverride size: 1200x2608\nmCurrentOrientation=0"):
+            turn = w.crop_rotation(raw, (2608, 1200))
+            self.assertEqual(w.crop_bounds([1600, 200, 2240, 680], 2608, 1200, turn), "480:640:200:1600")
+            self.assertEqual(w.crop_bounds([2608, 1200, 448, 0], 2608, 1200, turn), "1200:2160:0:448")
+        self.assertEqual(w.crop_rotation("Physical size: 2560x1600", (2560, 1600)), 0)
+        self.assertEqual(w.crop_bounds([1600, 200, 2240, 680], 2608, 1200, 2), "640:480:1600:200")
+        with self.assertRaises(ValueError):
+            w.crop_rotation("", (2608, 1200))
+
+    def test_failed_crop_switch_rolls_back_only_once(self):
+        import io
+        w, serial = self.ui, self.phone.serial
+        w.show_devices([self.phone], 0)
+        original, cropped, restored = Mock(), Mock(), Mock()
+        for proc in (original, cropped, restored):
+            proc.stdout = io.BytesIO()
+            proc.wait.return_value = 1
+            proc.poll.return_value = None
+        original.active_crop = None
+        cropped.active_crop = region = "480:640:200:1600"
+        with patch.dict(w.processes, {serial: original}), patch.dict(w.crops), \
+             patch.object(app.mirror_window, "close_video"), patch.object(w, "start_mirror") as launch:
+            launch.side_effect = lambda: w.processes.update({serial: cropped if serial in w.crops else restored})
+            w.change_region(original, region)
+            w.read_process_output(original, serial)
+            w.update()
+            self.assertIs(w.processes[serial], cropped)
+            w.read_process_output(cropped, serial)
+            w.update()
+            self.assertNotIn(serial, w.crops)
+            self.assertIs(w.processes[serial], restored)
+            w.read_process_output(restored, serial)
+            w.update()
+            self.assertEqual(launch.call_count, 2)
+
+    def test_landscape_selection_to_scrcpy(self):
+        from PIL import Image
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        png = app.shot_editor.encode(Image.new("RGB", (2608, 1200)))
+        with patch.dict(w.crops), patch.object(app.CommandRunner, "run", return_value=(
+                0, "Physical size: 1200x2608\nmCurrentOrientation=1")), \
+             patch.object(app.subprocess, "run", return_value=Mock(stdout=png)), \
+             patch.object(app.threading, "Thread", side_effect=lambda target, **kw: Mock(start=target)):
+            w.open_crop()
+            win = w.dialogs["局部投屏 · " + self.phone.serial]
+            self.addCleanup(lambda: win.winfo_exists() and win.destroy())
+            w.update()
+            body = win.winfo_children()[0]
+            canvas = next(t for t in body.winfo_children() if isinstance(t, tk.Canvas))
+            canvas.event_generate("<Button-1>", x=canvas.winfo_width()*3//4, y=0)
+            canvas.event_generate("<ButtonRelease-1>", x=canvas.winfo_width(), y=canvas.winfo_height())
+            apply = next(b for t in body.winfo_children() for b in t.winfo_children()
+                         if b.cget("text") == "应用选区")
+            apply.invoke()
+            args = w.build_command(self.phone)
+            width, height, x, y = map(int, args[args.index("--crop")+1].split(":"))
+            self.assertGreater(y, 1900)
+            self.assertLessEqual(x+width, 1200)
+            self.assertLessEqual(y+height, 2608)
 
     def test_home_mouse_press_avoids_focus_ring(self):
         w = self.ui
@@ -915,11 +1009,10 @@ class DesktopTests(unittest.TestCase):
                 w.state(state)
 
     def test_dialogs_fit_above_taskbar(self):
-        import cv2
-        import numpy as np
+        from PIL import Image
         w = self.ui
         w.show_devices([self.phone], 0)
-        png = cv2.imencode(".png", np.zeros((1920, 900, 3), dtype=np.uint8))[1].tobytes()
+        png = app.shot_editor.encode(Image.new("RGB", (900, 1920)))
         with patch.object(app.mirror_window, "dialog_area", return_value=(0, 0, 1366, 710, 16, 48)), \
              patch.object(w, "winfo_rooty", return_value=450):
             w.open_performance()
@@ -1298,6 +1391,32 @@ class DesktopTests(unittest.TestCase):
                 page.reset_split(None)
                 self.assertNotIn("web_split", w.config_data)
                 video.mount.assert_called_once_with(page.slot)
+            finally:
+                page.destroy()
+
+    def test_web_short_and_wide_layouts(self):
+        w = self.ui
+        bounds = ((0, 0, 360, 720), (0, 0, 1920, 1200))
+        with patch.object(app.mirror_window, "EmbeddedVideo") as embedded, \
+             patch.object(app.mirror_window, "window_bounds", return_value=bounds), \
+             patch.dict(w.config_data, web_split=.72):
+            video = embedded.return_value
+            video.ratio = .46
+            page = web_view.WebView(w, Mock(), 123, Mock())
+            try:
+                page.window.state("normal")
+                for width, height, columns in [(620, 360, 2), (1024, 560, 1), (740, 440, 2)]:
+                    page.window.geometry(f"{w.px(width)}x{w.px(height)}")
+                    w.update()
+                    self.assertEqual(page.bar_columns, columns)
+                    for button in page.toolbar_buttons:
+                        self.assertTrue(button.winfo_ismapped())
+                        self.assertGreaterEqual(button.winfo_height(), w.px(24))
+                    self.assertTrue(page.slot.winfo_ismapped())
+                    available = page.page.html.winfo_width()
+                    self.assertGreaterEqual(available-page.pane.winfo_width(), min(w.px(320), int(.48*available))-2)
+                    self.assertEqual(page.split, .72)
+                video.mount.assert_called_once()
             finally:
                 page.destroy()
 

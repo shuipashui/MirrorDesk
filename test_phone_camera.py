@@ -29,8 +29,7 @@ def synthetic_frame():
 
 class CameraTests(unittest.TestCase):
     def test_mirror_and_rate(self):
-        import numpy as np
-        pixels = np.arange(12, dtype=np.uint8).reshape(3, 4)
+        pixels = memoryview(bytearray(range(12))).cast("B", (3, 4))
         mirrored = cam.mirror_nv12(pixels)
         self.assertEqual(mirrored.tolist(), [[3, 2, 1, 0], [7, 6, 5, 4], [10, 11, 8, 9]])
         cmd = cam.preview_command("scrcpy", "usb", "front", None, 15, True)
@@ -63,7 +62,8 @@ class CameraTests(unittest.TestCase):
             decoder.close()
         self.assertEqual(frame.shape, (24, 16))
         self.assertEqual(frame[0, 0], 80)
-        self.assertEqual(frame[16, :4].tolist(), [100, 150, 100, 150])
+        self.assertEqual(frame.tolist()[16][:4], [100, 150, 100, 150])
+        self.assertTrue(cam.preview_pixels(frame).startswith(b"P6\n234 234\n255\n"))
         name = "MirrorDeskTest" + uuid.uuid4().hex
         output = cam.Output(16, 16, 30, name)
         try:

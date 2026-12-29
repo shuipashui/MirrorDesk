@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from importlib.metadata import distribution
 from pathlib import Path
 
 import zipfile
@@ -16,14 +17,24 @@ NAME = "MirrorDesk"
 
 
 def trim_runtime(package):
-    # Video decoding uses scrcpy's libavcodec. OpenCV only handles still frames
-    # and QR codes, so its separate VideoCapture/VideoWriter backend is unused.
     root = package / "_internal"
-    for dll in (root / "cv2").glob("opencv_videoio_ffmpeg*.dll"):
-        dll.unlink()
     for cache in root.rglob("*.pyc"):
         if "__pycache__" in cache.parts and cache.parent.parent.joinpath(cache.name.split(".")[0]+".py").is_file():
             cache.unlink()
+    # A developer's environment may contain optional scientific dependencies.
+    for pattern in ("numpy*", "cv2*", "*openblas*", "_avif*.pyd"):
+        if any(root.rglob(pattern)):
+            raise RuntimeError(f"Unexpected runtime dependency: {pattern}")
+
+
+def copy_licenses(package):
+    for name in ("Pillow", "zxing-cpp"):
+        dist = distribution(name)
+        for path in dist.files or ():
+            if "license" in path.name.lower() or "notice" in path.name.lower():
+                target = package / "_internal" / "licenses" / name / path.name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(dist.locate_file(path), target)
 
 
 def archive_package(package, output):
@@ -34,13 +45,12 @@ def archive_package(package, output):
 
 
 def build():
-    import cv2
     if sys.platform != "win32" or platform.machine() != "AMD64" or sys.maxsize < 2**32:
         raise SystemExit("Build with 64-bit Python on Windows x64.")
     for name in ("adb.exe", "scrcpy.exe", "scrcpy-direct.exe", "scrcpy-server", "scrcpy-server-ime"):
         if not (ROOT / TOOLS / name).is_file():
             raise SystemExit(f"Missing {TOOLS / name}")
-    subprocess.run([sys.executable, "-c", "import cv2, tkinter, tkinterweb"], check=True)
+    subprocess.run([sys.executable, "-c", "import tkinter, tkinterweb, zxingcpp; from PIL import Image"], check=True)
     output = ROOT / "dist"
     output.mkdir(exist_ok=True)
     env = os.environ.copy()
@@ -56,14 +66,18 @@ def build():
             "--workpath", str(stage / "build"), "--specpath", tmp,
             "--distpath", str(stage / "release"),
             "--collect-all", "tkinterweb", "--collect-all", "tkinterweb_tkhtml",
+            # The editor draws geometry, and Tk renders text. Only PNG, PPM,
+            # BMP and JPEG codecs are needed for screenshots and QR imports.
+            "--exclude-module", "numpy", "--exclude-module", "cv2",
+            "--exclude-module", "PIL._avif", "--exclude-module", "PIL._webp",
+            "--exclude-module", "PIL._imagingft", "--exclude-module", "PIL._imagingcms",
         ]
         subprocess.run([*args, str(ROOT / "app.py")], check=True, cwd=ROOT, env=env)
         package = stage / "release" / NAME
         # Preserve scrcpy's relative paths. Avoid duplicating its DLLs in the
         # Python library directory, where they can interfere with other imports.
         shutil.copytree(ROOT / TOOLS, package / "_internal" / TOOLS)
-        for license_file in Path(cv2.__file__).parent.glob("LICENSE*.txt"):
-            shutil.copy2(license_file, package / "_internal" / "cv2")
+        copy_licenses(package)
         for filename in ("LICENSE.txt", "LICENSE_PYTHON.txt"):
             license_file = Path(sys.base_prefix) / filename
             if license_file.is_file():
@@ -71,11 +85,14 @@ def build():
                 break
         shutil.copyfile(ROOT / "portable.txt", package / "使用说明.txt")
         trim_runtime(package)
+        subprocess.run([str(package / (NAME + ".exe")), "--check-runtime"],
+                       cwd=package, check=True, timeout=30)
         archive = stage / "MirrorDesk-win64.zip"
         archive_package(package, archive)
         target = output / archive.name
         archive.replace(target)
-        print(target)
+        size = sum(f.stat().st_size for f in package.rglob("*") if f.is_file())
+        print(f"{target} ({target.stat().st_size/2**20:.2f} MiB, extracted {size/2**20:.2f} MiB)")
 
 
 if __name__ == "__main__":

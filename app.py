@@ -28,6 +28,8 @@ from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "MirrorDesk"
 CONFIG_PATH = Path.home() / ".mirrordesk.json"
+DISPLAY_QUERY = ("wm size; dumpsys display | grep -m1 'mCurrentOrientation=' || "
+                 "dumpsys input | grep -m1 SurfaceOrientation")
 PHONE_ACTIONS = {
     "通知栏": ("cmd", "statusbar", "expand-notifications"),
     "快捷设置": ("cmd", "statusbar", "expand-settings"),
@@ -729,12 +731,10 @@ class MirrorDesk(Desktop, tk.Tk):
         if not path:
             return
         try:
-            import cv2
-            import numpy as np
-            image = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
-            if image is None:
-                raise ValueError("无法读取图片")
-            data, _, _ = cv2.QRCodeDetector().detectAndDecode(image)
+            from PIL import Image
+            import wireless_qr
+            with Image.open(path, formats=("PNG", "JPEG", "BMP")) as image:
+                data = wireless_qr.read_qr(image)
             if data:
                 parsed_address, parsed_code = self.parse_pairing_qr(data)
                 if parsed_address:
@@ -746,9 +746,9 @@ class MirrorDesk(Desktop, tk.Tk):
                 result_label.configure(text="已识别二维码，地址/配对码已自动填充，请核对后点击配对。" if parsed_address or parsed_code else "已读取二维码，但格式未包含可用的 ADB 地址或配对码。")
                 self.log("已读取二维码图片")
             else:
-                result_label.configure(text="未识别到二维码。请改用 6 位配对码，或安装 opencv-python 后重试。")
+                result_label.configure(text="未识别到二维码。请换一张清晰的图片或改用 6 位配对码。")
         except ImportError:
-            result_label.configure(text="当前未安装二维码识别组件。请使用 6 位配对码，或执行 pip install opencv-python。")
+            result_label.configure(text="当前未安装二维码识别组件。请使用 6 位配对码，或重新安装项目依赖。")
         except Exception as exc:
             result_label.configure(text="二维码读取失败: " + str(exc))
 
@@ -2241,10 +2241,27 @@ class MirrorDesk(Desktop, tk.Tk):
                     success = not code or process in self.stopping
                     self.status.configure(text="投屏已结束" if success else "投屏异常退出，请查看运行日志")
                     restore = vars(process).pop("restore_view", None)
+                    # Only roll back a live region switch that failed before its
+                    # first frame. Never expand a standalone crop to full screen.
+                    rollback = vars(process).pop("crop_rollback", None)
+                    failed_switch = (rollback and not success and code != 2 and
+                                     not vars(process).get("video_size") and
+                                     self.crops.get(serial) == vars(process).get("active_crop"))
+                    if failed_switch:
+                        previous, restore = rollback
+                        if previous:
+                            self.crops[serial] = previous
+                        else:
+                            self.crops.pop(serial, None)
+                        self.log("局部投屏启动失败，已还原切换前的选区")
                     if restore and not self.closing and self.option_serial == serial:
                         self.start_mirror()
                         new_video = self.processes.get(serial)
                         if new_video:
+                            if failed_switch:
+                                self.status.configure(text="局部投屏失败，正在恢复原画面，请重新框选")
+                            elif self.crops.get(serial):
+                                new_video.crop_rollback = (vars(process).get("active_crop"), restore)
                             def reopen(attempt=0):
                                 if (self.closing or self.processes.get(serial) is not new_video
                                         or self.option_serial != serial or new_video.poll() is not None
@@ -2956,16 +2973,33 @@ class MirrorDesk(Desktop, tk.Tk):
         update()
 
     @staticmethod
+    def crop_rotation(info, screenshot=None):
+        """Match the captured frame even if the device turned during the ADB query."""
+        sizes = re.findall(r"(?:Physical|Override) size:\s*(\d+)x(\d+)", info)
+        rotation = re.search(r"(?:mCurrentOrientation\s*=|SurfaceOrientation:)\s*([0-3])\b", info)
+        if screenshot and sizes:
+            w, h = screenshot
+            nw, nh = map(int, sizes[-1])
+            if w != h and nw != nh:
+                return int((w > h) != (nw > nh))
+        if rotation:
+            return int(rotation[1])
+        raise ValueError("无法确定手机屏幕方向")
+
+    def read_crop_rotation(self, serial, screenshot=None):
+        _, info = CommandRunner(lambda _: None).run(
+            [self.adb, "-s", serial, "shell", DISPLAY_QUERY], timeout=5)
+        return self.crop_rotation(info, screenshot)
+
+    @staticmethod
     def crop_bounds(box, width, height, rotation):
         x, y, r, b = box
         x, r = sorted((max(0, min(width, n)) for n in (x, r)))
         y, b = sorted((max(0, min(height, n)) for n in (y, b)))
-        if rotation == 1:
-            x, y, r, b = height-b, x, height-y, r
-        elif rotation == 2:
-            x, y, r, b = width-r, height-b, width-x, height-y
-        elif rotation == 3:
-            x, y, r, b = y, width-r, b, width-x
+        # scrcpy 4.1 VideoFilter.addCrop transposes the axes for odd
+        # rotations. It does not reflect either coordinate.
+        if rotation % 2:
+            x, y, r, b = y, x, b, r
         w, h = (r-x)//2*2, (b-y)//2*2
         if min(w, h) < 64:
             return None
@@ -3150,12 +3184,11 @@ class MirrorDesk(Desktop, tk.Tk):
                 def compare():
                     rect = None
                     try:
-                        import cv2
                         shot = subprocess.run([self.adb, "-s", d.serial, "exec-out", "screencap", "-p"],
                             capture_output=True, timeout=12, creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
                         other = shot_editor.decode(shot.stdout)
-                        if other.shape[:2] == (height, width):
-                            rect = shot_editor.video_region(preview, cv2.resize(other, preview.shape[1::-1], interpolation=cv2.INTER_AREA))
+                        if other.size == (width, height):
+                            rect = shot_editor.video_region(preview, other.resize(preview.size))
                     except Exception as exc:
                         self.log(f"视频识别失败 {exc}")
                     if not self.closing:
@@ -3172,19 +3205,17 @@ class MirrorDesk(Desktop, tk.Tk):
         maxh = max(1, available_h - (win.winfo_reqheight()-canvas.winfo_reqheight()) - self.px(4))
         def work():
             try:
-                import cv2
                 adb = [self.adb, "-s", d.serial]
-                _, raw = CommandRunner(lambda _: None).run(adb+["shell", "dumpsys input | grep -m1 SurfaceOrientation"], timeout=5)
-                rotation = re.search(r"SurfaceOrientation:\s*([0-3])", raw)
                 shot = subprocess.run(adb+["exec-out", "screencap", "-p"], capture_output=True, timeout=12,
                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 image = shot_editor.decode(shot.stdout)
-                h, w = image.shape[:2]
+                w, h = image.size
+                rotation = self.read_crop_rotation(d.serial, (w, h))
                 scale = min(maxw/w, maxh/h, 1)
-                small = cv2.resize(image, (round(w*scale), round(h*scale)), interpolation=cv2.INTER_AREA)
-                data = cv2.imencode(".ppm", small)[1].tobytes()
+                small = image.resize((max(1, round(w*scale)), max(1, round(h*scale))))
+                data = shot_editor.encode(small, "PPM")
                 if not self.closing:
-                    self.after(0, show, data, w, h, scale, int(rotation[1]) if rotation else 0, small)
+                    self.after(0, show, data, w, h, scale, rotation, small)
             except Exception as exc:
                 self.log(f"裁剪预览失败 {exc}")
                 if not self.closing:
@@ -4013,5 +4044,18 @@ def signal_recording(pid):
 
 if __name__ == "__main__":
     import multiprocessing
+    import sys
     multiprocessing.freeze_support()
+    if sys.argv[1:] == ["--check-runtime"]:
+        # Exercise lazy imports inside the portable build without starting ADB.
+        from tkinterweb import HtmlFrame
+        import phone_camera
+        code = wireless_qr.qr_pixels(*wireless_qr.credentials()).convert("RGB")
+        sample = shot_editor.decode(shot_editor.encode(code))
+        shot_editor.apply_edit(sample, ("画笔", [(0, 0), (2, 2)], "#ff0000", 1))
+        shot_editor.dib(sample)
+        shot_editor.encode(sample, "PPM")
+        decoder = phone_camera.Decoder()
+        decoder.close()
+        raise SystemExit(0)
     MirrorDesk().mainloop()

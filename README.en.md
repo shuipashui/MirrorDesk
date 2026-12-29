@@ -41,7 +41,7 @@ For wireless mirroring on Android 11 or later, connect both devices to the same 
 
 ## Test and build a portable ZIP
 
-Run these commands from the project folder after creating the virtual environment. The build dependencies include OpenCV for QR code recognition.
+Run these commands from the project folder after creating the virtual environment. The dependencies include Pillow for image editing and zxing-cpp for QR codes.
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
