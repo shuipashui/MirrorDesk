@@ -5,16 +5,16 @@ from pathlib import Path
 import tempfile
 import tkinter as tk
 
-import app
-import phone_camera
-import sidebar
-import projection_keys
-import web_view
-import device_watch
-from desktop import PRESETS, QUICK_DEFAULTS, quick_layout
+from mirrordesk import app
+from mirrordesk import phone_camera
+from mirrordesk import sidebar
+from mirrordesk import projection_keys
+from mirrordesk import web_view
+from mirrordesk import device_watch
+from mirrordesk.desktop import PRESETS, QUICK_DEFAULTS, quick_layout
 import queue
 import os
-from app import MirrorDesk, Device, RecordingSettings
+from mirrordesk.app import MirrorDesk, Device, RecordingSettings
 
 
 class Connections(unittest.TestCase):
@@ -42,6 +42,21 @@ class Connections(unittest.TestCase):
             self.assertEqual(device_watch.read_status("abc", "status"), "state=3")
         self.assertEqual([call.args[0] for call in stream.sendall.call_args_list],
                          [b"0012host:transport:abc", b"000cshell:status"])
+
+    def test_first_scan_queues_results_before_ui_and_starts_tracking_immediately(self):
+        ui = Mock(closing=False, refresh_in_progress=False, events=queue.Queue(),
+                  adb=__file__, connection_sources={}, instance=None, adb_ok=None)
+        ui.parse_adb_devices = MirrorDesk.parse_adb_devices
+        ui.usb_watch.get.return_value = True
+        with patch.object(app, "local_devices", return_value=""), patch.object(
+                app.threading, "Thread", side_effect=lambda target, **kw: Mock(start=target)):
+            MirrorDesk.refresh_devices(ui, initial=True)
+        ui.set_action_busy.assert_not_called()
+        ui.after.assert_not_called()
+        ui.device_watch.start.assert_not_called()
+        MirrorDesk.consume_events(ui)
+        ui.show_devices.assert_called_once_with([], 0)
+        ui.device_watch.start.assert_called_once_with()
 
     def test_tracker_accepts_fragmented_messages_without_polling(self):
         messages = queue.Queue()
@@ -520,8 +535,8 @@ class DesktopTests(unittest.TestCase):
             for child in parent.winfo_children():
                 yield child
                 yield from widgets(child)
-        with patch("app_projection.fetch_apps", return_value=(35, {"org.test.first": ("First", False),
-                "org.test.clock": ("时钟", True)})), patch("app_projection.launch") as launch, \
+        with patch("mirrordesk.app_projection.fetch_apps", return_value=(35, {"org.test.first": ("First", False),
+                "org.test.clock": ("时钟", True)})), patch("mirrordesk.app_projection.launch") as launch, \
                 patch.object(app.threading, "Thread", side_effect=lambda target, **kw: Mock(start=target)):
             w.quick_buttons[0][0].invoke()
             w.update()
@@ -933,6 +948,20 @@ class DesktopTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             w.crop_rotation("", (2608, 1200))
 
+    def test_cancel_expanding_a_shared_region_keeps_original_process(self):
+        w, serial = self.ui, self.phone.serial
+        proc = Mock(active_crop="400:200:0:0")
+        proc.poll.return_value = None
+        with patch.dict(w.processes, {serial: proc}), patch.dict(w.crops, {serial: proc.active_crop}), \
+             patch.object(app.desktop_share, "active", return_value=True), \
+             patch.object(app.messagebox, "askokcancel", return_value=False) as confirm, \
+             patch.object(app.mirror_window, "close_video") as close:
+            w.change_region(proc, None)
+            confirm.assert_called_once()
+            close.assert_not_called()
+            self.assertNotIn(proc, w.stopping)
+            self.assertEqual(w.crops[serial], proc.active_crop)
+
     def test_failed_crop_switch_rolls_back_only_once(self):
         import io
         w, serial = self.ui, self.phone.serial
@@ -1131,7 +1160,7 @@ class DesktopTests(unittest.TestCase):
         with patch.object(tk.Menu, "tk_popup"), patch.object(phone_camera, "open_camera") as camera:
             w.device_menu(self.wifi.serial)
             self.assertEqual(w._device_menu.entrycget(2, "label").strip(), "摄像头投屏")
-            with patch("desktop_share.toggle") as share:
+            with patch("mirrordesk.desktop_share.toggle") as share:
                 w.tree.selection_set(self.phone.serial)
                 self.assertEqual(w._device_menu.entrycget(3, "label").strip(), "远程分享")
                 w._device_menu.invoke(3)
@@ -1385,6 +1414,30 @@ class DesktopTests(unittest.TestCase):
             finally:
                 page.destroy()
             group.assert_called_with(page.window, None)
+
+    def test_web_templates_fit_one_page_after_resize(self):
+        w = self.ui
+        with patch.object(app.mirror_window, "EmbeddedVideo") as embedded, \
+             patch.object(app.mirror_window, "window_bounds", return_value=((0,0,360,720),(0,0,1920,1080))), \
+             patch.dict(w.config_data, web_split=None):
+            embedded.return_value.ratio = .5
+            page = web_view.WebView(w, Mock(), 123, Mock())
+            try:
+                page.window.state("normal")
+                for template in web_view.TEMPLATES:
+                    page.set_template(template)
+                    lengths = []
+                    for width,height in ((670,465),(1070,715)):
+                        page.window.geometry(f"{w.px(width)}x{w.px(height)}")
+                        w.update()
+                        html = page.page.html
+                        self.assertLessEqual(html.bbox()[3], html.winfo_height()+2)
+                        self.assertTrue(page.slot.winfo_ismapped())
+                        lengths.append(len(page.page.document.getElementById("article").textContent))
+                    self.assertGreater(lengths[1], lengths[0])
+                    self.assertGreater(lengths[1], 230)
+            finally:
+                page.destroy()
 
     def test_web_restore_left_portrait_before_mount(self):
         w = self.ui
@@ -1836,8 +1889,8 @@ class DesktopTests(unittest.TestCase):
     def test_touch_server_only_used_for_selected_physical_video(self):
         w = self.ui
         with patch.dict(w.config_data, {"device_mouse": {"abc": "touch"}}), \
-                patch.dict(app.os.environ), patch("app.subprocess.Popen") as popen, \
-                patch("app.threading.Thread"):
+                patch.dict(app.os.environ), patch("mirrordesk.app.subprocess.Popen") as popen, \
+                patch("mirrordesk.app.threading.Thread"):
             app.os.environ.pop("SCRCPY_SERVER_PATH", None)
             cmd = w.build_command(self.phone)
             self.assertIn("--mouse=sdk", cmd)

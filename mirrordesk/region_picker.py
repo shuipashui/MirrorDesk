@@ -4,7 +4,7 @@ import re
 import tkinter as tk
 from tkinter import ttk
 
-import mirror_window as mw
+from mirrordesk import mirror_window as mw
 
 
 def bounds(value, rotation):
@@ -105,6 +105,29 @@ class Selection:
             self.changed(self.box)
 
 
+def crop_button(parent, role, caption, command=None, *, live=False, disabled=False):
+    """Shared selection controls for the floating strip and the full preview."""
+    colors = {
+        "apply": ("#2563eb", "#ffffff", "#1d4ed8", "#1742ad"),
+        "detect": ("#d6eaff", "#103f88", "#badbff", "#a1ceff"),
+        "reset": ("#e8eef6", "#364862", "#dae3ef", "#c8d6e8"),
+        "cancel": ("#35465e", "#f3f6fb", "#485c78", "#29384d"),
+    }
+    bg, fg, hover, down = colors[role]
+    inactive, muted = ("#314055", "#aabbd2") if live else ("#e7edf6", "#6c7e95")
+    style = ttk.Style(parent)
+    name = f"Crop{role}{'Live' if live else 'Preview'}.TButton"
+    p = lambda n: round(n*parent.winfo_fpixels("1i")/96)
+    style.configure(name, background=bg, foreground=fg, relief="flat", borderwidth=0,
+                    padding=(p(12), p(7)), width=-1,
+                    font=("Microsoft YaHei UI", 10, "bold" if role == "apply" else "normal"))
+    states = [("disabled", inactive), ("pressed", down), ("active", hover), ("!disabled", bg)]
+    style.map(name, foreground=[("disabled", muted), ("!disabled", fg)],
+              background=states, lightcolor=states, darkcolor=states, bordercolor=states)
+    return ttk.Button(parent, style=name, text=caption, command=command,
+                      state="disabled" if disabled else "normal", cursor="hand2")
+
+
 class LiveRegion:
     """A dim input shield catches drags. A keyed overlay draws crisp, opaque handles."""
     def __init__(self, app, serial, process, hwnd, natural, rotation):
@@ -132,14 +155,17 @@ class LiveRegion:
         canvas.pack(fill="both", expand=True)
         self.selector = Selection(canvas, self.changed, self.shield)
         self.bar = layer()
-        body = ttk.Frame(self.bar, padding=app.px(6))
+        p = app.px
+        body = tk.Frame(self.bar, bg="#172438", padx=p(8), pady=p(8),
+                        highlightbackground="#465870", highlightthickness=1)
         body.pack()
-        self.hint = ttk.Label(body, width=19, anchor="center")
-        self.hint.pack(side="left")
-        self.ok = ttk.Button(body, text="应用选区", style="Primary.TButton", command=self.apply)
+        self.hint = tk.Label(body, width=19, anchor="center", fg="#d0e7ff", bg="#172438",
+                             font=("Microsoft YaHei UI", 10))
+        self.hint.pack(side="left", padx=(0,p(6)))
+        self.ok = crop_button(body, "apply", "应用选区", self.apply, live=True, disabled=True)
         self.ok.pack(side="right")
-        for label, fn in (("取消",self.close), ("识别视频", self.preview)):
-            ttk.Button(body, text=label, width=8, command=fn).pack(side="right", padx=3)
+        crop_button(body, "cancel", "取消", self.close, live=True).pack(side="right", padx=p(6))
+        crop_button(body, "detect", "识别视频", self.preview, live=True).pack(side="right")
         self.bar.update_idletasks()
         self.shield.bind("<Double-Button-1>", lambda _: self.apply())
         self.tick()

@@ -8,8 +8,8 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
-from desktop import BLUE, FONT, INK, SLATE, WHITE
-from symbols import icon
+from mirrordesk.desktop import BLUE, FONT, INK, SLATE, WHITE
+from mirrordesk.symbols import icon
 
 
 # Pass the edited PNG through stdin. No script files or screenshot files on disk.

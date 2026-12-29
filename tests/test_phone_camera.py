@@ -8,7 +8,7 @@ import unittest
 import uuid
 from unittest.mock import Mock, patch
 
-import phone_camera as cam
+from mirrordesk import phone_camera as cam
 
 
 def synthetic_frame():

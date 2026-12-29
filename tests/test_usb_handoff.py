@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import build_windows
-import usb_handoff as usb
+from mirrordesk import usb_handoff as usb
 
 
 class UsbHandoffTests(unittest.TestCase):

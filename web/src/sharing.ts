@@ -161,6 +161,17 @@ export function createSharing(state: ShareSource, baseUrl?: string) {
   let client: ShareSource["scrcpy"];
   let refreshStatic: number;
   let requestPicture: () => void, requestVideo: () => void;
+  let resetSurface: () => void;
+  // Only the desktop host can replace a source inside an existing session.
+  // Browser mirroring continues to fail closed on an unexpected change.
+  function reframe() {
+    if (!link || !state.running || client !== state.scrcpy) return;
+    deny();
+    Object.assign(area, areaOf(state));
+    resetSurface?.();
+    if (phase.value === "view")
+      link.send({ type: "view", cropped: !!state.region, pictures: true });
+  }
   function valid() {
     return (
       state.running &&
@@ -181,7 +192,7 @@ export function createSharing(state: ShareSource, baseUrl?: string) {
     code = url.value = "";
     error.value = reason;
     clearInterval(refreshStatic);
-    requestPicture = requestVideo = undefined;
+    resetSurface = requestPicture = requestVideo = undefined;
     state.shareFrame = undefined;
     state.stopShare = undefined;
     input?.grant();
@@ -330,16 +341,36 @@ export function createSharing(state: ShareSource, baseUrl?: string) {
       // to an isolated canvas that never contains pixels outside the selected area.
       const surface = document.createElement("canvas"),
         ctx = surface.getContext("2d", { alpha: false });
-      const { x, y, w, h, rotation } = area;
-      const scale = Math.min(1, 1280 / Math.max(w, h));
-      const dw = 2 * Math.max(1, Math.floor((w * scale) / 2)),
+      let last = -Infinity,
+        dw: number,
+        dh: number,
+        pictures = false;
+      let sendPicture: ReturnType<typeof createPictureSource>;
+      resetSurface = () => {
+        const { w, h, rotation } = area;
+        const scale = Math.min(1, 1280 / Math.max(w, h));
+        dw = 2 * Math.max(1, Math.floor((w * scale) / 2));
         dh = 2 * Math.max(1, Math.floor((h * scale) / 2));
-      surface.width = rotation % 2 ? dh : dw;
-      surface.height = rotation % 2 ? dw : dh;
-      ctx.translate(surface.width / 2, surface.height / 2);
-      ctx.rotate((rotation * Math.PI) / 2);
-      ctx.imageSmoothingEnabled = false;
-      let last = -Infinity;
+        surface.width = rotation % 2 ? dh : dw;
+        surface.height = rotation % 2 ? dw : dh;
+        ctx.translate(surface.width / 2, surface.height / 2);
+        ctx.rotate((rotation * Math.PI) / 2);
+        ctx.imageSmoothingEnabled = false;
+        last = -Infinity;
+        const source = createPictureSource(
+          surface,
+          () =>
+            sendPicture === source &&
+            current === link &&
+            valid() &&
+            Date.now() < deadline &&
+            pictures &&
+            last !== -Infinity,
+          current.picture,
+        );
+        sendPicture = source;
+      };
+      resetSurface();
       const draw = (frame: VideoFrame | ImageBitmap) => {
         if (current !== link) return;
         if (!valid() || Date.now() >= deadline) {
@@ -355,27 +386,21 @@ export function createSharing(state: ShareSource, baseUrl?: string) {
           return;
         }
         try {
+          const { x, y, w, h } = area;
           ctx.drawImage(frame, x, y, w, h, -dw / 2, -dh / 2, dw, dh);
           last = performance.now();
         } catch {
           failed();
         }
       };
-      let pictures = false;
-      const sendPicture = createPictureSource(
-        surface,
-        () =>
-          current === link &&
-          valid() &&
-          Date.now() < deadline &&
-          pictures &&
-          last !== -Infinity,
-        current.picture,
-      );
       requestPicture = () => {
         pictures = true;
         if (stream) stream.getVideoTracks()[0].enabled = false;
-        void sendPicture().catch(() => current.send({ type: "picture-error" }));
+        const source = sendPicture;
+        void source().catch(() => {
+          if (source === sendPicture && current === link)
+            current.send({ type: "picture-error" });
+        });
       };
       requestVideo = () => {
         pictures = false;
@@ -438,6 +463,7 @@ export function createSharing(state: ShareSource, baseUrl?: string) {
     start,
     answer,
     approve,
+    reframe,
     deny,
     allow,
     stop,

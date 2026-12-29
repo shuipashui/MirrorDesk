@@ -1,7 +1,6 @@
 """Android camera preview and Windows OBS Virtual Camera output."""
 import ctypes as ct
 import os
-from pathlib import Path
 import queue
 import socket
 import struct
@@ -11,10 +10,12 @@ import time
 import tkinter as tk
 from tkinter import ttk
 import uuid
-import mirror_window as mw
+
+from mirrordesk.paths import TOOLS_ROOT
+from mirrordesk import mirror_window as mw
 from PIL import Image
 
-TOOLS = Path(__file__).resolve().parent / "tools" / "scrcpy" / "scrcpy-win64-v4.1"
+TOOLS = TOOLS_ROOT / "scrcpy" / "scrcpy-win64-v4.1"
 CAMERAS = {"后置": "back", "前置": "front"}
 SIZES = {"720p": "1280x720", "1080p": "1920x1080", "自动": None}
 

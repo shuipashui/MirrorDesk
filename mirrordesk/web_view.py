@@ -6,49 +6,9 @@ import time
 import threading
 from collections import Counter
 
-import mirror_window as mw
-from symbols import icon
-
-
-ARTICLES = [
-    ("响应式布局", "让内容适应不同的屏幕",
-     "一套界面需要同时适应宽屏、窄屏和不同的阅读距离。调整窗口宽度，观察示例的显示效果。",
-     [("先确定内容的顺序", "先排好标题、摘要和主要操作，再决定如何分栏。空间不够时，保留阅读顺序比压缩文字更重要。"),
-      ("按内容选择断点", "拖动窗口边缘，找到段落变窄、按钮换行的位置。将这些位置作为布局切换的参考。"),
-      ("预览与检查", "在预览区域滚动和点击，检查文字、间距以及控件的可达性。")]),
-    ("交互设计", "让每次操作都有反馈",
-     "用户点击一个控件后，需要知道操作是否生效、当前处理进度以及如何返回上一步。",
-     [("区分不同状态", "在默认、悬停和选中状态之间保持清晰的差异。重要状态同时使用文字和颜色说明。"),
-      ("缩短操作路径", "把常用功能放在距离内容最近的位置，让连续操作保持在同一视线范围内。"),
-      ("测试真实操作", "交替使用鼠标、键盘和触摸操作，检查焦点是否按预期移动。")]),
-    ("文字排版", "建立易读的文字层级",
-     "一页内容通常包含多个阅读层级。合理安排字号、行长和段落间距，有助于快速找到关键信息。",
-     [("控制行长", "正文区域随窗口变化时，要同时考虑每行字数。过长的行会增加换行时的定位难度。"),
-      ("保留段间距", "让相邻段落之间的间距大于同一段落内的行距，帮助读者识别内容分组。"),
-      ("检查对比度", "在不同亮度和缩放比例下阅读正文，检查小字号文字和浅色背景的搭配。")]),
-]
-
-
-TEMPLATES = {
-    "设计指南": ARTICLES,
-    "项目周报": [
-        ("本周进展", "本周工作概览", "本周重点是完成第一轮联调，并把测试反馈按影响范围归类。",
-         [("已完成", "交付核心流程，补齐界面在小尺寸设备上的适配。"),
-          ("进行中", "准备第二轮验收，复核已关闭的问题。"), ("待确认", "下周三确认上线窗口和回退安排。")]),
-        ("会议纪要", "项目例会", "议题包括阶段进展、交付依赖和需要协作的事项。",
-         [("设计", "周二交付更新后的组件清单。"), ("开发", "周三前完成预览环境部署。"), ("测试", "周五整理回归报告。")]),
-        ("任务清单", "下周安排", "按优先级安排工作，先处理影响交付的任务。",
-         [("高优先级", "完成版本验收和缺陷清理。"), ("中优先级", "整理新同事的环境配置文档。"), ("待排期", "归档调研记录。")])],
-    "阅读笔记": [
-        ("慢读", "留一点空白给思考", "读完一页，合上书，试着用自己的话说出刚才读到了什么。",
-         [("带着问题开始", "把今天想回答的一个问题写在纸上。读到相应段落时，留下简短批注。"),
-          ("回看", "第二天再看昨天的记录，划去已经不需要的部分。")]),
-        ("摘记", "观察日常的细节", "午后的光沿着窗框一点点挪动，桌上的阴影逐渐变短。",
-         [("街巷", "巷口那家面包店又开门了。清晨总能闻到烘烤的麦香。"), ("四季", "河岸的树先长出新叶，风从枝头经过，声音也换了。")]),
-        ("书单", "这个月想读的书", "换一个方向阅读，给已有的想法找一些新的参照。",
-         [("城市与建筑", "从每天走过的街道开始，观察公共空间怎样影响人的脚步。"),
-          ("自然观察", "了解几种附近常见的植物，记下第一次开花的时间。")])],
-}
+from mirrordesk import mirror_window as mw
+from mirrordesk.symbols import icon
+from mirrordesk.web_articles import ARTICLES, TEMPLATES
 
 
 def dominant_color(samples):
@@ -86,6 +46,7 @@ class WebView:
         win.protocol("WM_DELETE_WINDOW", close)
         p = app.px
         self.index = 0
+        self.article_job = self.article_layout = None
         self.links = []
         self.trim = True
         self.toolbar_buttons = []
@@ -157,7 +118,7 @@ class WebView:
             self.build_toolbar()
             self.page = view = HtmlFrame(win, messages_enabled=False, javascript_enabled=False, selection_enabled=False,
                 threading_enabled=False, images_enabled=False, objects_enabled=False, forms_enabled=False,
-                vertical_scrollbar="auto", horizontal_scrollbar=False, on_link_click=lambda _: None)
+                vertical_scrollbar=False, horizontal_scrollbar=False, on_link_click=lambda _: None)
             view.pack(fill="both", expand=True)
             view.load_html(self.layout())
             self.pane = tk.Frame(view.html, bd=0, highlightthickness=0)
@@ -456,6 +417,8 @@ class WebView:
         self.arrow = tk.Button(bar, bd=0, highlightthickness=0, padx=0, pady=0, cursor="hand2",
                                font=("Segoe UI", 14, "bold"), command=self.toggle_toolbar)
         self.update_arrow()
+        self.arrow.bind("<Button-3>", lambda e: self.app.projection_menu(
+            next((s for s, proc in self.app.processes.items() if proc is self.video.process), None), e))
         bar.bind("<Configure>", lambda event: self.layout_toolbar(event.height))
         for i, (symbol, caption, _) in enumerate(app.sidebar.actions):
             if symbol == "full":
@@ -577,22 +540,65 @@ class WebView:
 
     def select(self, index):
         self.index = index
-        name, title, intro, sections = self.articles[index]
         for i, btn in enumerate(self.links):
             btn.configure(bg=self.background if i == index else self.tab_color)
         self.update_address()
-        text = f'<div class="tag">DESIGN NOTES　 /　0{index+1}</div><h1>{title}</h1><p>{intro}</p>'
-        if self.template == "项目周报":
-            text = f'<div class="tag">WEEKLY　/　{name}</div><h1>{title}</h1><p>{intro}</p>'
-            text += "".join(f'<div style="padding:12px 4px;border-bottom:1px solid #8295aa"><b>{h}</b><p>{v}</p></div>' for h,v in sections)
-            sections = []
-        elif self.template == "阅读笔记":
-            text = f'<div class="tag">随笔　·　{name}</div><h1>{title}</h1><blockquote>{intro}</blockquote>'
-            text += "".join(f'<h2>— {h}</h2><p>　　{v}</p>' for h,v in sections)
-            sections = []
+        self.queue_article()
+
+    def queue_article(self):
+        self.article_dirty = True
+        if not self.closed and self.article_job is None:
+            self.article_job = self.window.after_idle(self.fit_article)
+
+    def fit_article(self):
+        """Use actual Tkhtml line breaks and show only complete sections on one screen."""
+        # Setting innerHTML runs a nested Tk update. Defer changes triggered
+        # by that update until this measurement has finished.
+        self.article_dirty = False
+        try:
+            self.render_article()
+        finally:
+            self.article_job = None
+            if self.article_dirty:
+                self.queue_article()
+
+    def render_article(self):
+        html, doc = self.page.html, self.page.document
+        height = html.winfo_height()
+        key = (self.template, self.index, html.winfo_width(), height,
+               self.pane.winfo_reqwidth(), self.article_size, self.side)
+        if self.closed or height < 2 or key == self.article_layout:
+            return
+        self.article_layout = key
+        name, title, intro, sections = self.articles[self.index]
+        weekly = self.template == "项目周报"
+        notes = self.template == "阅读笔记"
+        tag = f"WEEKLY　/　{name}" if weekly else f"随笔　·　{name}" if notes else f"DESIGN NOTES　/　0{self.index+1}"
+        header = f'<div class="tag">{tag}</div><h1>{title}</h1>'
+        parts = [f'<p id="s0">{intro}</p>']
         for i, (heading, paragraph) in enumerate(sections, 1):
-            text += f'<h2>{i}. {heading}</h2><p>{paragraph}</p>'
-        self.page.document.getElementById("article").innerHTML = text
+            if weekly:
+                part = (f'<div style="padding:.7em 0;border-bottom:1px solid #8295aa">'
+                        f'<b>{heading}</b><p>{paragraph}</p></div>')
+            else:
+                prefix = "— " if notes else f"{i}. "
+                part = f'<h2>{prefix}{heading}</h2><p>{paragraph}</p>'
+            parts.append(f'<div id="s{i}">{part}</div>')
+        article = doc.getElementById("article")
+        article.innerHTML = header + "".join(parts)
+        if self.closed:
+            return
+        limit = height - self.app.px(self.article_size[1])
+        count = 0
+        for i in range(len(parts)):
+            rect = doc.getElementById(f"s{i}").getBoundingClientRect()
+            if rect.y + rect.height > limit:
+                break
+            count += 1
+        if count == 0:
+            article.innerHTML = header + "<p>" + intro.split("。")[0] + "。</p>"
+        elif count < len(parts):
+            article.innerHTML = header + "".join(parts[:count])
         self.page.yview_moveto(0)
 
     def update_address(self):
@@ -655,6 +661,7 @@ class WebView:
         maxwidth = pane_width - handle - min(p(64), round(pane_width * .30))
         h = max(1, min(pane_height/visible, maxwidth / ratio))
         self.pane.configure(width=pane_width, height=pane_height)
+        self.queue_article()
         left = self.side == "left"
         self.divider.place(relx=1 if left else 0, anchor="ne" if left else "nw",
                            y=0, width=handle, relheight=1)
@@ -673,6 +680,8 @@ class WebView:
 
     def destroy(self):
         self.closed = True
+        if self.article_job:
+            self.window.after_cancel(self.article_job)
         self.cancel_pick()
         self.video.detach()
         self.taskbar_group(None)

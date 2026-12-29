@@ -8,9 +8,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from PIL import Image
-import app
-import shot_editor
-import wireless_qr
+from mirrordesk import app
+from mirrordesk import shot_editor
+from mirrordesk import wireless_qr
 
 
 class Pairing(unittest.TestCase):

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from "vue";
+import { onMounted, ref, shallowReactive, watch } from "vue";
 import SharePanel from "./SharePanel.vue";
 import { createSharing, type ShareSource } from "../sharing";
 
@@ -8,7 +8,9 @@ history.replaceState(null, "", location.pathname);
 const preview = ref<HTMLCanvasElement>();
 const ready = ref(false);
 const ended = ref("");
-const state: ShareSource = {
+const switching = ref(false);
+let source = "";
+const state = shallowReactive<ShareSource>({
   running: false,
   width: 0,
   height: 0,
@@ -22,7 +24,7 @@ const state: ShareSource = {
       },
     },
   },
-};
+});
 const sharing = createSharing(
   state,
   "https://shuipashui.github.io/MirrorDesk/",
@@ -32,11 +34,11 @@ const { phase } = sharing;
 async function post(path: string, command?: unknown) {
   const response = await fetch(path, {
     method: "POST",
-    headers: { "X-MirrorDesk": session[1] },
+    headers: { "X-MirrorDesk": session[1], "X-Source": source },
     body: JSON.stringify(command),
     credentials: "omit",
     keepalive: path === "/stop",
-    signal: AbortSignal.timeout(ready.value ? 6000 : 15000),
+    signal: AbortSignal.timeout(15000),
   });
   if (!response.ok)
     throw new Error(response.status === 409 ? await response.text() : "");
@@ -47,14 +49,22 @@ let queue = Promise.resolve(),
   lease = 0,
   confirmed = 0;
 function control(command: string | number[]) {
-  const id = lease;
+  const id = lease,
+    origin = source;
   queue = queue
     .then(async () => {
-      if (ended.value || (command !== "revoke" && id !== lease)) return;
+      if (
+        ended.value ||
+        switching.value ||
+        origin !== source ||
+        (command !== "revoke" && id !== lease)
+      )
+        return;
       await post("/control", command);
       if (command === "grant" && id === lease) confirmed = id;
     })
     .catch(() => {
+      if (origin !== source || switching.value) return;
       if (command === "revoke") finish("已断开分享");
       else if (id === lease) sharing.deny();
     });
@@ -82,16 +92,33 @@ async function readFrame() {
   if (ended.value) return;
   try {
     const before = confirmed;
-    const buf = await (await post("/frame")).arrayBuffer();
+    const response = await post("/frame");
+    if (ended.value) return;
+    if (response.status === 204) {
+      if (!switching.value) {
+        switching.value = true;
+        sharing.reframe();
+        preview.value.width = preview.value.width;
+      }
+      window.setTimeout(readFrame, 150);
+      return;
+    }
+    const next = response.headers.get("X-Source");
+    const buf = await response.arrayBuffer();
     if (ended.value) return;
     const [width, height, rotation, grant] = new Uint32Array(buf, 0, 4);
     if (before && before === confirmed && !grant) sharing.deny();
     const canvas = preview.value;
     const ctx = canvas.getContext("2d", { alpha: false });
-    if (!ready.value) {
+    if (!ready.value || next !== source) {
+      source = next;
+      switching.value = false;
       Object.assign(state, { width, height, rotation, running: true });
-      if (session[2] === "crop")
-        state.region = [0, 0, width, height, width, height];
+      state.region =
+        response.headers.get("X-Cropped") === "1"
+          ? [0, 0, width, height, width, height]
+          : undefined;
+      sharing.reframe();
       canvas.width = rotation % 2 ? height : width;
       canvas.height = rotation % 2 ? width : height;
       ctx.translate(canvas.width / 2, canvas.height / 2);
@@ -147,17 +174,19 @@ onMounted(() => {
       <aside>
         <canvas v-show="ready" ref="preview"></canvas>
         <span>{{
-          !ready
-            ? "正在读取投屏画面…"
-            : phase === "control"
-              ? "访客可控制 · 在投屏窗口点击可收回"
-              : phase === "view" || phase === "request"
-                ? "访客正在观看"
-                : "本机预览 · 尚未发送画面"
+          switching
+            ? "正在切换投屏画面…"
+            : !ready
+              ? "正在读取投屏画面…"
+              : phase === "control"
+                ? "访客可控制 · 在投屏窗口点击可收回"
+                : phase === "view" || phase === "request"
+                  ? "访客正在观看"
+                  : "本机预览 · 尚未发送画面"
         }}</span>
       </aside>
       <article>
-        <SharePanel v-if="ready" :state="state" :sharing="sharing" />
+        <SharePanel desktop v-if="ready" :state="state" :sharing="sharing" />
         <p class="note">
           分享时请保持此页打开。关闭此页会结束分享，桌面投屏继续运行。
         </p>

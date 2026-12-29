@@ -26,7 +26,8 @@ def local_devices():
     if any(os.environ.get(key) for key in ("ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS", "ANDROID_ADB_SERVER_PORT")):
         return None
     try:
-        with socket.create_connection(("127.0.0.1", 5037), timeout=.25) as stream:
+        with socket.create_connection(("127.0.0.1", 5037), timeout=.05) as stream:
+            stream.settimeout(.5)
             request_service(stream, b"host:devices-l")
             length = int(read_exact(stream, 4), 16)
             return read_exact(stream, length).decode("utf-8", errors="replace")

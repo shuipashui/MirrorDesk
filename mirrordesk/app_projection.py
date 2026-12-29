@@ -6,7 +6,7 @@ import threading
 import tkinter as tk
 from tkinter import ttk, messagebox
 
-import mirror_window
+from mirrordesk import mirror_window
 
 
 WECHAT = "com.tencent.mm"

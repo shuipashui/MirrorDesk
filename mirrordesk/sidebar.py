@@ -3,9 +3,9 @@ import time
 import tkinter as tk
 from tkinter import font
 
-import mirror_window
-import desktop_share
-from symbols import icon
+from mirrordesk import mirror_window
+from mirrordesk import desktop_share
+from mirrordesk.symbols import icon
 
 
 BASE = "#f5f9ff"
@@ -193,6 +193,8 @@ class Sidebar:
         self.arrow = tk.Label(win, bg=IDLE, fg="white", bd=0, padx=0, pady=0,
                               cursor="hand2", font=("Segoe UI", 15, "bold"))
         self.arrow.bind("<ButtonRelease-1>", self.toggle_fold)
+        self.arrow.bind("<Button-3>", lambda e: self.app.projection_menu(self.serial, e)
+                        if self.select_target() else "break")
         self.label_font = font.Font(root=win, family="Microsoft YaHei UI", size=10)
         labels = [label for _, label, _ in self.actions[:-1]] + ["截图编辑", "停止录制", "手机亮屏", "停止分享"]
         # Tk also inserts padx between the image and text in compound labels.
@@ -291,7 +293,9 @@ class Sidebar:
         win.attributes("-alpha", 1.0 if inside else (.68 if folded else IDLE_ALPHA))
         win.configure(bg=BASE if inside else IDLE)
         win.geometry(f"{width+extra}x{height}+{x}+{y}")
-        self.arrow.configure(text="›" if folded == on_left else "‹",
+        arrow = "›" if folded == on_left else "‹"
+        self.arrow.configure(text=arrow if folded or not inside else arrow + "  右键菜单",
+                             font=("Microsoft YaHei UI", 9, "bold") if inside and not folded else ("Segoe UI", 15, "bold"),
                              bg=HOVER if inside else IDLE, fg=TEXT if inside else "white")
         self.arrow.place(x=0, y=0, width=width+extra, height=tab)
         for i, (symbol, caption, _) in enumerate(self.actions):

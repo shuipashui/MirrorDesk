@@ -6,6 +6,7 @@ const props = defineProps<{
   state: Pick<ScrcpyState, "region">;
   sharing: ReturnType<typeof createSharing>;
   busy?: boolean;
+  desktop?: boolean;
 }>();
 const { sharing, state } = props;
 const emit = defineEmits(["start"]);
@@ -226,8 +227,11 @@ async function copyLink() {
     </template>
     <p v-if="error" class="err" role="alert">{{ error }}</p>
     <p class="foot">
-      每次分享最长 30
-      分钟。请隐藏敏感通知，对方可自行截图或录屏。更改选区、旋转画面或断开投屏会结束分享。
+      每次分享最长 30 分钟。请隐藏敏感通知，对方可自行截图或录屏。{{
+        desktop
+          ? "切换选区或画质会收回控制权，停止投屏会结束分享。"
+          : "更改选区、旋转画面或断开投屏会结束分享。"
+      }}
     </p>
   </section>
 </template>

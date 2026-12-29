@@ -3,15 +3,16 @@ import os
 from pathlib import Path
 import tempfile
 import time
+import tkinter as tk
 import unittest
 from unittest.mock import Mock, patch
 import uuid
 import zipfile
 
-import app
-import file_ops
-import region_picker
-import shell_tools
+from mirrordesk import app
+from mirrordesk import file_ops
+from mirrordesk import region_picker
+from mirrordesk import shell_tools
 
 
 class TransferTests(unittest.TestCase):
@@ -170,6 +171,45 @@ class SessionTests(unittest.TestCase):
         with patch.dict(w.recordings,{self.phone.serial:rec}):
             w.update_record_clock()
             self.assertIn("01:02 / 03:00",w.rec_badge.cget("text"))
+
+    def test_record_indicators_are_per_device_and_can_be_hidden(self):
+        w = self.w
+        w.show_devices([self.phone, self.wifi], 0)
+        a, b = self.phone.serial, self.wifi.serial
+        with tempfile.TemporaryDirectory() as root, patch.dict(w.recordings), patch.dict(w.recording_paths):
+            for i, serial in enumerate((a,b), 1):
+                path = Path(root) / str(i)
+                path.write_bytes(bytes(i*1048576))
+                w.recording_paths[serial] = path
+                w.recordings[serial] = Mock(record_started=time.monotonic()-i*60, record_limit=0)
+            w.update_record_clock()
+            self.assertIn("1.0 MB", w.indicators[a].text)
+            self.assertIn("2.0 MB", w.indicators[b].text)
+            w.recordings.pop(a)
+            w.update_record_clock()
+            self.assertEqual(list(w.indicators), [b])
+            w.config_data["record_indicator"] = False
+            w.update_record_clock()
+            self.assertFalse(w.indicators)
+            self.assertIn("2.0 MB", w.rec_badge.cget("text"))
+
+    def test_right_click_actions_stay_on_requested_device(self):
+        w = self.w
+        w.show_devices([self.phone, self.wifi], 0)
+        w.update()
+        with patch.object(tk.Menu, "tk_popup", autospec=True) as popup, patch.object(w, "start_mirror") as start:
+            event = Mock(x_root=21, y_root=37)
+            w.projection_menu(self.wifi.serial, event)
+            menu, x, y = popup.call_args.args
+            self.assertEqual((x, y), (21, 37))
+            self.assertEqual(menu.entrycget(2, "label"), "开始投屏")
+            w.tree.selection_set(self.phone.serial)
+            menu.invoke(2)
+            start.assert_called_once()
+            self.assertEqual(w.selected_device_silent().serial, self.wifi.serial)
+            w.show_devices([self.phone], 0)
+            menu.invoke(2)
+            start.assert_called_once()
 
     def test_export_does_not_include_serial_and_log(self):
         w = self.w

@@ -1,11 +1,12 @@
 """Release the local ADB server without depending on the current directory or PATH."""
 import os
-from pathlib import Path
 import socket
 import subprocess
 import time
 from tkinter import messagebox
 import webbrowser
+
+from mirrordesk.paths import TOOLS_ROOT
 
 WEB_URL = "https://shuipashui.github.io/MirrorDesk/"
 WARNING = ("停止本机 ADB 会断开所有手机的 USB 和无线调试连接，"
@@ -13,7 +14,7 @@ WARNING = ("停止本机 ADB 会断开所有手机的 USB 和无线调试连接�
 
 
 def bundled_adb():
-    return Path(__file__).resolve().parent / "tools" / "scrcpy" / "scrcpy-win64-v4.1" / "adb.exe"
+    return TOOLS_ROOT / "scrcpy" / "scrcpy-win64-v4.1" / "adb.exe"
 
 
 def listening():

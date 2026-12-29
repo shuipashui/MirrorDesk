@@ -3,14 +3,15 @@ import hmac
 import http.server
 import json
 import mmap
-from pathlib import Path
 import secrets
 import struct
 import threading
 import time
 import webbrowser
 
-ASSETS = Path(__file__).resolve().parent / "tools" / "share"
+from mirrordesk.paths import TOOLS_ROOT
+
+ASSETS = TOOLS_ROOT / "share"
 FILES = {"/": ("index.html", "text/html; charset=utf-8"),
          "/host.js": ("host.js", "application/javascript; charset=utf-8"),
          "/host.css": ("host.css", "text/css; charset=utf-8")}
@@ -117,8 +118,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         super().setup()
         self.connection.settimeout(5)
 
-    def reply(self, status, data=b"", mime="application/octet-stream"):
+    def reply(self, status, data=b"", mime="application/octet-stream", source=None):
         self.send_response(status)
+        if source:
+            generation, cropped = source
+            self.send_header("X-Source", str(generation))
+            self.send_header("X-Cropped", "1" if cropped else "0")
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
@@ -153,19 +158,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             s.disconnect()
             return self.reply(204)
         if self.path == "/frame":
-            try:
-                frame = s.bridge.frame(s.stopped)
-            except (ValueError, TimeoutError, ConnectionError) as exc:
-                s.stopped.set()
-                return self.reply(409, str(exc).encode())
-            s.seen = time.monotonic()
-            return self.reply(200, frame)
+            status, frame, source = s.read_frame()
+            return self.reply(status, frame, source=source)
         if self.path == "/control":
             try:
                 cmd = json.loads(data)
             except (ValueError, UnicodeError):
                 return self.reply(400)
-            if s.bridge.control(cmd, s.cropped):
+            if s.control(cmd, self.headers.get("X-Source")):
                 return self.reply(204)
             return self.reply(403)
         return self.reply(404)
@@ -179,7 +179,11 @@ class ShareServer(http.server.ThreadingHTTPServer):
         self.stopped = threading.Event()
         self.closed = threading.Event()
         self.secret = secrets.token_urlsafe(32)
+        self.lock = threading.Lock()
+        self.cancel = threading.Event()
+        self.generation = 1
         self.process = process
+        self.serial = vars(process).get("share_serial")
         self.cropped = bool(vars(process).get("active_crop"))
         self.seen = time.monotonic() + 30
         super().__init__(("127.0.0.1", 0), Handler)
@@ -199,26 +203,116 @@ class ShareServer(http.server.ThreadingHTTPServer):
         # Browser may close a pending frame request while navigating away.
         pass
 
+    def read_frame(self):
+        with self.lock:
+            bridge, cancel = self.bridge, self.cancel
+            self.seen = time.monotonic() + (12 if bridge and not bridge.shape else 0)
+            if not bridge:
+                return 204, b"", None
+        try:
+            data = bridge.frame(cancel)
+        except (ValueError, TimeoutError, ConnectionError) as exc:
+            with self.lock:
+                if cancel.is_set():
+                    return 204, b"", None
+                self.stopped.set()
+                return 409, str(exc).encode(), None
+        with self.lock:
+            if cancel.is_set():
+                return 204, b"", None
+            self.seen = time.monotonic()
+            return 200, data, (self.generation, self.cropped)
+
+    def control(self, command, generation):
+        with self.lock:
+            # The previous bridge has already been revoked during a switch.
+            if command == "revoke" and (not self.bridge or generation != str(self.generation)):
+                return True
+            return (not self.stopped.is_set() and self.bridge is not None
+                    and generation == str(self.generation)
+                    and self.bridge.control(command, self.cropped))
+
+    def pause(self, process, region):
+        with self.lock:
+            if self.stopped.is_set() or self.process is not process:
+                return
+            self.cancel.set()
+            self.bridge.close()
+            self.bridge = self.process = None
+            self.target = region
+            self.deadline = time.monotonic() + 15
+
+    def resume(self, process):
+        with self.lock:
+            if self.stopped.is_set() or self.process is not None:
+                return
+            if (not process or process.poll() is not None or not vars(process).get("share_channel")
+                    or vars(process).get("share_serial") != self.serial
+                    or vars(process).get("active_crop") != self.target or time.monotonic() >= self.deadline):
+                self.stopped.set()
+                return
+            try:
+                self.bridge = Bridge(process.share_channel)
+            except (OSError, ValueError):
+                self.stopped.set()
+                return
+            self.cancel = threading.Event()
+            self.generation += 1
+            self.cropped = bool(self.target)
+            self.process = process
+            process.share_server = self
+            self.seen = time.monotonic() + 12
+
     def disconnect(self):
-        self.stopped.set()
-        with self.bridge.lock:
-            if not self.bridge.memory.closed:
-                self.bridge.put(10, 0)
-                self.bridge.put(0, 0)
+        with self.lock:
+            self.stopped.set()
+            self.cancel.set()
+            if self.bridge:
+                with self.bridge.lock:
+                    if not self.bridge.memory.closed:
+                        self.bridge.put(10, 0)
+                        self.bridge.put(0, 0)
+
+    def alive(self):
+        with self.lock:
+            now = time.monotonic()
+            if self.stopped.is_set():
+                return False
+            if self.process is None:
+                return now < self.deadline
+            return self.process.poll() is None and now - self.seen < 10
 
     def serve(self):
         try:
-            while (not self.stopped.is_set() and self.process.poll() is None
-                   and time.monotonic() - self.seen < 10):
+            while self.alive():
                 self.handle_request()
         finally:
-            self.stopped.set()
+            self.disconnect()
             self.server_close()
-            self.bridge.close()
+            if self.bridge:
+                self.bridge.close()
             self.closed.set()
 
     def start(self):
         threading.Thread(target=self.serve, daemon=True).start()
+
+
+def pause(process, region):
+    server = vars(process).get("share_server")
+    if server:
+        server.pause(process, region)
+
+
+def process_exited(process):
+    server = vars(process).get("share_server")
+    if server and server.process is process:
+        server.disconnect()
+
+
+def resume(previous, process):
+    server = vars(previous).pop("share_server", None)
+    if server:
+        server.resume(process)
 
 
 def stop(process):
@@ -246,6 +340,8 @@ def toggle(app):
     if active(process):
         stop(process)
         app.status.configure(text="已停止此设备的远程分享")
+        return
+    if process in app.stopping:
         return
     previous = vars(process).get("share_server")
     if previous and not previous.closed.wait(.35):

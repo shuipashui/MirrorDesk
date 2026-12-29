@@ -5,8 +5,8 @@ import queue
 import threading
 import time
 
-import mirror_window as mw
-from web_view import WebView, MiniView
+from mirrordesk import mirror_window as mw
+from mirrordesk.web_view import WebView, MiniView
 
 
 DOUBLE_SECONDS = .32

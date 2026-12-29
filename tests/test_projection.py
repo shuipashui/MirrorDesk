@@ -4,9 +4,9 @@ import os
 import unittest
 from unittest.mock import Mock, patch
 
-import app
-import device_watch
-import app_projection as projection
+from mirrordesk import app
+from mirrordesk import device_watch
+from mirrordesk import app_projection as projection
 
 
 class PanelWake(unittest.TestCase):
@@ -22,10 +22,10 @@ class PanelWake(unittest.TestCase):
                 fn(*args)
         ui.after.side_effect = schedule
         with patch.dict(os.environ, {}, clear=True), \
-             patch("app.time.monotonic", side_effect=[10, 10, 12, 20, 3600, 3601, 7200]), \
+             patch("mirrordesk.app.time.monotonic", side_effect=[10, 10, 12, 20, 3600, 3601, 7200]), \
              patch.object(app.mirror_window, "video_click", side_effect=[False]*4 + [True, False]), \
-             patch("app.threading.Thread") as worker, \
-             patch("app.read_status", return_value="mWakefulness=Asleep") as query:
+             patch("mirrordesk.app.threading.Thread") as worker, \
+             patch("mirrordesk.app.read_status", return_value="mWakefulness=Asleep") as query:
             app.MirrorDesk.watch_power(ui, "abc", video)
             for _ in range(3):
                 ticks.pop()()
@@ -53,7 +53,7 @@ class PanelWake(unittest.TestCase):
             ui.panel_confirmed.side_effect = lambda *args: app.MirrorDesk.panel_confirmed(ui, *args)
             with patch.object(app.mirror_window, "set_screen_off", return_value=True), \
                  patch.object(app.CommandRunner, "run", return_value=(0, result)), \
-                 patch("app.threading.Thread") as worker:
+                 patch("mirrordesk.app.threading.Thread") as worker:
                 worker.return_value.start.side_effect = lambda: worker.call_args.kwargs["target"]()
                 app.MirrorDesk.request_panel(ui, "abc", video, True)
             self.assertEqual(ui.panel_requests, {})
@@ -71,7 +71,7 @@ class PanelWake(unittest.TestCase):
         app.MirrorDesk.wake_phone(ui, "abc", video)
         ui.run_device_command.call_args.kwargs["callback"](0, "")
         ui.request_panel.assert_called_once_with("abc", video, False)
-        with patch("app.threading.Thread") as worker:
+        with patch("mirrordesk.app.threading.Thread") as worker:
             check()
             worker.assert_not_called()
 
@@ -98,7 +98,7 @@ class PanelWake(unittest.TestCase):
         data = b"".join(self.touch(t, a) for t, a in
                         [(1, "DOWN"), (1.1, "UP"), (1.2, "DOWN"), (1.3, "UP")])
         stop = app.threading.Event()
-        with patch.dict(os.environ, {}, clear=True), patch("device_watch.socket.create_connection") as conn:
+        with patch.dict(os.environ, {}, clear=True), patch("mirrordesk.device_watch.socket.create_connection") as conn:
             stream = conn.return_value.__enter__.return_value
             stream.recv.side_effect = [b"OKAY", b"OKAY", data[:24], data[24:], b"OKAY", b"OKAY"]
             self.assertTrue(device_watch.wait_panel_gesture("abc", stop))
@@ -136,9 +136,9 @@ class PanelWake(unittest.TestCase):
                 callback(*args)
         ui.after.side_effect = schedule
         with patch.object(app.mirror_window, "video_click", return_value=False), \
-             patch("app.time.monotonic", return_value=10), \
-             patch("app.wait_panel_gesture", return_value=True) as gesture, \
-             patch("app.threading.Thread") as worker:
+             patch("mirrordesk.app.time.monotonic", return_value=10), \
+             patch("mirrordesk.app.wait_panel_gesture", return_value=True) as gesture, \
+             patch("mirrordesk.app.threading.Thread") as worker:
             app.MirrorDesk.watch_power(ui, "abc", video)
             worker.assert_not_called()
             ui.panel_off["abc"] = True
@@ -274,7 +274,7 @@ class AppWindows(unittest.TestCase):
 
 
     def test_cached_adb_list_and_fallback(self):
-        import device_watch
+        from mirrordesk import device_watch
         stream = Mock()
         stream.recv.side_effect = [b"OKAY", b"000b", b"abc", b" device\n"]
         with patch.object(device_watch.os, "environ", {}), patch.object(device_watch.socket, "create_connection") as connect:

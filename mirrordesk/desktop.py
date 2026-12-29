@@ -1,15 +1,16 @@
 """MirrorDesk's device list and projection controls."""
 import math
-from pathlib import Path
 import tkinter as tk
 from tkinter import ttk
-from symbols import icon
-from sidebar import Sidebars
-import app_projection
-import phone_camera
-import desktop_share
-import usb_handoff
-import file_ops
+
+from mirrordesk.paths import TOOLS_ROOT
+from mirrordesk.symbols import icon
+from mirrordesk.sidebar import Sidebars
+from mirrordesk import app_projection
+from mirrordesk import phone_camera
+from mirrordesk import desktop_share
+from mirrordesk import usb_handoff
+from mirrordesk import file_ops
 
 
 INK = "#13243d"
@@ -253,7 +254,7 @@ class Desktop:
         listing.pack(fill="both", expand=True, pady=(p(0), p(10)))
         self.tree = ttk.Treeview(listing, columns=("device", "link", "state", "more"), show="headings",
                                  height=3, selectmode="browse")
-        for key, label, width in [("device", "设备", 72), ("link", "连接", 46), ("state", "状态", 69),
+        for key, label, width in [("device", "设备 · 右键", 72), ("link", "连接", 46), ("state", "状态", 69),
                                   ("more", "", 40)]:
             self.tree.heading(key, text=label)
             self.tree.column(key, width=p(width), minwidth=p(width), stretch=key == "device", anchor="center")
@@ -261,6 +262,7 @@ class Desktop:
         self.tree.bind("<<TreeviewSelect>>", lambda _: self.update_selection())
         self.tree.bind("<Motion>", self.device_hover)
         self.tree.bind("<Button-1>", self.device_click)
+        self.tree.bind("<Button-3>", lambda e: self.projection_menu(self.tree.identify_row(e.y), e))
         self.tree.bind("<Double-1>", lambda e: self.device_click(e, double=True))
         self.tree.bind("<Shift-F10>", lambda _: self.device_menu(self.tree.focus()))
         self.tree.bind("<Return>", lambda _: self.activate_device())
@@ -661,7 +663,7 @@ class Desktop:
         self.center_window(dialog)
 
     def direct_client(self):
-        return Path(__file__).resolve().parent / "tools/scrcpy/scrcpy-win64-v4.1/scrcpy-direct.exe"
+        return TOOLS_ROOT / "scrcpy/scrcpy-win64-v4.1/scrcpy-direct.exe"
 
     def save_controls(self):
         self.config_data["direct_keyboard"] = self.keyboard_mode.get()
@@ -828,6 +830,8 @@ class Desktop:
                   wraplength=p(350)).pack(anchor="w", pady=p(6))
         system, _ = page("系统与更新", "info", "MirrorDesk  " + self.version, "更新检查只查询 GitHub 正式版本")
         Switch(system, "最小化到系统托盘", self.minimize_tray, self.save_session_options).pack(anchor="w")
+        ttk.Label(system, text="最小化后，右键任务栏右下角的 MirrorDesk 图标可控制投屏。",
+                  style="Sub.TLabel", wraplength=p(360)).pack(anchor="w", pady=p(5))
         divider(system)
         action(system, "检查更新", "检查 GitHub 上是否有新版便携包", self.check_version, "web")
         divider(system)
@@ -883,6 +887,63 @@ class Desktop:
         if double:
             self.activate_device()
             return "break"
+
+    def projection_menu(self, serial, event):
+        """Quick actions on the device row or either sidebar arrow."""
+        tree = self.tree
+        if not serial or not tree.exists(serial) or not tree.set(serial, "more"):
+            return "break"
+        device = next((d for d in self.devices if d.serial == serial and d.state == "device"), None)
+        if not device:
+            return "break"
+        tree.selection_set(serial)
+        tree.focus(serial)
+        self.update_selection()
+        video = self.processes.get(serial)
+        recorder = self.recordings.get(serial)
+        active = self.running(self.processes, serial)
+        menu = tk.Menu(self, tearoff=False, font=(FONT, 10), bg=WHITE, fg=INK,
+                       activebackground="#e6efff", activeforeground=BLUE)
+        menu.add_command(label=self.device_name(device)[:26], state="disabled")
+        menu.add_separator()
+
+        def run(command):
+            if (not tree.exists(serial) or not tree.set(serial, "more")
+                    or self.processes.get(serial) is not video
+                    or self.running(self.processes, serial) != active
+                    or self.recordings.get(serial) is not recorder):
+                self.status.configure(text="设备状态已变化，请重新打开菜单")
+                return
+            tree.selection_set(serial)
+            tree.focus(serial)
+            self.update_selection()
+            command()
+
+        def item(title, action, disabled=False):
+            menu.add_command(label=title, command=lambda: run(action),
+                             state="disabled" if disabled else "normal")
+
+        item("显示投屏窗口" if active else "开始投屏", self.activate_device)
+        item("截图编辑", self.capture_screenshot)
+        recording = self.running(self.recordings, serial)
+        saving = recorder is not None and (not recording or recorder in self.stopping)
+        item("正在保存…" if saving else "停止录制" if recording else
+             "取消等待录制" if serial in self.record_wait else "开始录制", self.toggle_recording, saving)
+        menu.add_separator()
+        item("局部投屏", self.open_crop)
+        if active:
+            if vars(video).get("active_crop") or serial in self.last_regions:
+                item("恢复完整画面" if vars(video).get("active_crop") else "恢复上次选区", self.quick_crop)
+            item("切换迷你窗", self.toggle_mini)
+            item("停止远程分享" if desktop_share.active(video) else "远程分享", lambda: desktop_share.toggle(self))
+            menu.add_separator()
+            item("停止投屏", self.stop_mirror, video in self.stopping)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+            self.after_idle(menu.destroy)
+        return "break"
 
     def device_menu(self, serial):
         tree, p = self.tree, self.px
@@ -978,7 +1039,7 @@ class Desktop:
         return serial in sessions and sessions[serial].poll() is None
 
     def bring_back_video(self):
-        import mirror_window
+        from mirrordesk import mirror_window
         d = self.selected_device_silent()
         if d and self.running(self.processes, d.serial):
             process = self.processes[d.serial]

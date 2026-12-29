@@ -5,7 +5,8 @@ import tkinter as tk
 from tkinter import simpledialog
 from pathlib import Path
 
-import mirror_window
+from mirrordesk import mirror_window
+from mirrordesk.record_indicator import RecordIndicator
 
 
 class SessionOptions:
@@ -18,6 +19,7 @@ class SessionOptions:
         self.retries = {}
         self.online = {}
         self.disconnecting = set()
+        self.indicators = {}
         self.record_clock = None
         self.last_regions = {}
 
@@ -153,7 +155,13 @@ class SessionOptions:
         self.status.configure(text="正在切换画质 · 重新启动当前投屏，已开始的录制不变")
 
     def update_record_clock(self):
+        if self.record_clock:
+            self.after_cancel(self.record_clock)
         self.record_clock = None
+        enabled = self.config_data.get("record_indicator", True)
+        for key in list(self.indicators):
+            if not enabled or self.closing or key not in self.recordings:
+                self.indicators.pop(key).close()
         if self.closing:
             return
         labels = []
@@ -170,7 +178,15 @@ class SessionOptions:
                 size = Path(self.recording_paths[serial]).stat().st_size
             except (KeyError, OSError):
                 size = 0
-            state = "正在保存" if proc in self.stopping else f"{elapsed} · {size/1048576:.1f} MB"
+            saving = proc in self.stopping
+            amount = f"{size/1048576:.1f} MB" if size < 1073741824 else f"{size/1073741824:.2f} GB"
+            state = f"{'保存中' if saving else elapsed} · {amount}"
+            if enabled:
+                if serial not in self.indicators:
+                    self.indicators[serial] = RecordIndicator(self, serial)
+                badge = self.indicators[serial]
+                badge.text = f"{'保存中' if saving else fmt(seconds)} · {amount}"
+                badge.saving = saving
             labels.append((serial, f"● {name[:12]}  {state}"))
         if not labels:
             self.rec_badge.pack_forget()

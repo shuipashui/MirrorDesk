@@ -3,9 +3,10 @@ import mmap
 import struct
 import threading
 import unittest
+from unittest.mock import patch
 from types import SimpleNamespace
 
-import desktop_share as share
+from mirrordesk import desktop_share as share
 
 
 class DesktopShareTests(unittest.TestCase):
@@ -63,6 +64,66 @@ class DesktopShareTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             b.frame(threading.Event())
         self.assertFalse(b.get(10))
+
+    def test_switch_cancels_pending_frame_and_fences_old_commands(self):
+        proc = SimpleNamespace(poll=lambda: None, share_serial="A")
+        proc.share_server = server = share.ShareServer(proc, self.bridge)
+        self.addCleanup(server.server_close)
+        self.prepare()
+        self.assertEqual(server.read_frame()[2], (1, False))
+        self.assertTrue(server.control("grant", "1"))
+        pending, waiting = [], threading.Event()
+        original = self.bridge.frame
+
+        def read(cancel):
+            waiting.set()
+            return original(cancel)
+        with patch.object(self.bridge, "frame", read):
+            reader = threading.Thread(target=lambda: pending.append(server.read_frame()))
+            reader.start()
+            self.assertTrue(waiting.wait(1))
+            region = "400:200:0:0"
+            share.pause(proc, region)
+            reader.join(1)
+        self.assertEqual(pending, [(204, b"", None)])
+        self.assertTrue(self.bridge.memory.closed)
+        share.process_exited(proc)
+        self.assertTrue(server.alive())
+        self.assertFalse(server.control("grant", "1"))
+        self.assertEqual(server.read_frame()[0], 204)
+        replacement = SimpleNamespace(poll=lambda: None, share_serial="A",
+                                      active_crop=region, share_channel="new")
+        self.bridge = share.Bridge(None, mmap.mmap(-1, share.SIZE))
+        with patch.object(share, "Bridge", return_value=self.bridge):
+            share.resume(proc, replacement)
+        self.assertIs(replacement.share_server, server)
+        self.assertFalse(share.active(proc))
+        self.prepare(rotation=1)
+        self.assertEqual(server.read_frame()[2], (2, True))
+        self.assertFalse(server.control("grant", "1"))
+        self.assertFalse(server.control([0, 10, 20], "2"))
+        self.assertTrue(server.control("grant", "2"))
+        self.assertFalse(server.control([3, 4, 0], "2"))
+        self.assertFalse(server.control([0, 10, 20], "1"))
+        self.assertTrue(server.control([0, 10, 20], "2"))
+        share.process_exited(replacement)
+        self.assertFalse(server.alive())
+
+    def test_no_handoff_to_full_screen_or_another_device(self):
+        for serial, crop in [("A", None), ("B", "crop")]:
+            with self.subTest(serial=serial, crop=crop):
+                proc = SimpleNamespace(poll=lambda: None, share_serial="A")
+                bridge = share.Bridge(None, mmap.mmap(-1, share.SIZE))
+                proc.share_server = server = share.ShareServer(proc, bridge)
+                self.addCleanup(server.server_close)
+                share.pause(proc, "crop")
+                new = SimpleNamespace(poll=lambda: None, share_serial=serial, active_crop=crop,
+                                      share_channel="new")
+                with patch.object(share, "Bridge") as create:
+                    share.resume(proc, new)
+                    create.assert_not_called()
+                self.assertTrue(server.stopped.is_set())
+                self.assertFalse(share.active(new))
 
     def test_loopback_access_and_shutdown(self):
         proc = SimpleNamespace(active_crop=True, poll=lambda: None)
