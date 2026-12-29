@@ -18,7 +18,7 @@ SHORTCUTS = {
     "web": ("切换网页模式", ""), "back": ("返回", ""), "home": ("主页", ""),
     "tasks": ("多任务", ""), "keyboard": ("键盘输入", ""), "panel": ("手机息屏 / 亮屏", ""),
     "louder": ("音量加", ""), "quieter": ("音量减", ""), "power": ("电源键", ""),
-    "passthrough": ("迷你窗穿透", ""), "restore": ("恢复完整界面", ""),
+    "passthrough": ("迷你窗穿透", "<Control-Alt-p>"), "restore": ("恢复完整界面", ""),
     "edit": ("截图编辑", ""), "mini": ("迷你悬浮窗", "<F8>"), "crop": ("局部投屏", ""),
 }
 VK = {**{f"F{i}": 111+i for i in range(1, 25)},

@@ -8,6 +8,7 @@ from sidebar import Sidebars
 import app_projection
 import phone_camera
 import desktop_share
+import file_ops
 
 
 INK = "#13243d"
@@ -204,7 +205,10 @@ class Desktop:
                   command=self.show_log, relief="flat", cursor="hand2", bd=0).pack(side="right")
         self.status = tk.Label(footer, text="", bg=SOFT, fg=SLATE, anchor="w", width=1,
                                font=(FONT, 9))
-        self.status.pack(side="left", fill="x", expand=True, padx=p(18))
+        self.status.pack(side="left", fill="x", expand=True, padx=p(12))
+        self.rec_badge = tk.Label(footer, bg="#fee9eb", fg="#ac2545", font=(FONT, 9, "bold"), padx=p(7))
+        self.cancel_retry = tk.Button(footer, command=self.cancel_retries, bg=SOFT, fg=BLUE, relief="flat",
+                                     cursor="hand2", bd=0)
         self.edit_shot_button = tk.Button(footer, text="编辑截图", fg=BLUE, bg=SOFT,
                   command=self.edit_last_screenshot, relief="flat", cursor="hand2", bd=0)
         self.log_window = tk.Toplevel(self)
@@ -250,6 +254,7 @@ class Desktop:
                                   ("more", "", 40)]:
             self.tree.heading(key, text=label)
             self.tree.column(key, width=p(width), minwidth=p(width), stretch=key == "device", anchor="center")
+        self.tree.bind("<Configure>", self.fit_device_names)
         self.tree.bind("<<TreeviewSelect>>", lambda _: self.update_selection())
         self.tree.bind("<Motion>", self.device_hover)
         self.tree.bind("<Button-1>", self.device_click)
@@ -289,7 +294,7 @@ class Desktop:
         segment.pack(fill="x", pady=(p(10), p(12)))
         for i, caption in enumerate(PRESETS):
             segment.columnconfigure(i, weight=1, uniform="quality")
-            tk.Radiobutton(segment, text=caption, value=caption, variable=self.preset,
+            tk.Radiobutton(segment, text=caption, value=caption, variable=self.preset, command=self.apply_quality,
                            indicatoron=False, relief="flat", offrelief="flat", bd=0, pady=p(9),
                            fg=INK, bg=SOFT, selectcolor="#cbdfff", activebackground="#e1ebff",
                            cursor="hand2").grid(row=0, column=i, sticky="ew", padx=(0 if not i else p(4), 0))
@@ -322,6 +327,7 @@ class Desktop:
         self.restore_action.configure(padding=(p(7), 0))
         self.device_title = ttk.Label(info, style="Title.TLabel", width=1)
         self.device_title.pack(side="left", fill="x", expand=True)
+        self.device_title.bind("<Configure>", self.fit_device_title)
         details = ttk.Frame(self.summary)
         details.grid(row=1, column=0, sticky="new", pady=(p(4), p(14)))
         self.device_details = ttk.Label(details, style="Sub.TLabel", width=1)
@@ -800,10 +806,61 @@ class Desktop:
         action(tools, "控制诊断", "检查已连接设备的控制状态", self.diagnose_control, "info")
         divider(tools)
         action(tools, "工具路径", "手动选择 ADB 和 scrcpy 程序", self.choose_tools, "folder")
+        general, _ = page("连接与文件", "folder", "连接与文件", "设备别名和自动投屏在设备的 ⋯ 菜单中设置")
+        Switch(general, "无线断开后自动重连", self.auto_retry, self.save_session_options).pack(anchor="w")
+        ttk.Label(general, text="仅重试本次连接的无线地址，最多 5 次。可在主页取消。", style="Sub.TLabel",
+                  wraplength=p(360)).pack(anchor="w", pady=p(6))
+        divider(general)
+        rule = ttk.Frame(general)
+        rule.pack(fill="x")
+        ttk.Label(rule, text="传输遇到同名文件").pack(side="left")
+        policy = ttk.Combobox(rule, values=file_ops.POLICIES, state="readonly", width=12)
+        policy.set(file_ops.policy(self.config_data))
+        policy.pack(side="right")
+        def choose_policy(_):
+            self.config_data["file_conflict"] = policy.get()
+            self.save_config()
+        policy.bind("<<ComboboxSelected>>", choose_policy)
+        ttk.Label(general, text="适用于上传和下载。覆盖会替换原文件。", style="Sub.TLabel",
+                  wraplength=p(350)).pack(anchor="w", pady=p(6))
+        system, _ = page("系统与更新", "info", "MirrorDesk  " + self.version, "更新检查只查询 GitHub 正式版本")
+        Switch(system, "最小化到系统托盘", self.minimize_tray, self.save_session_options).pack(anchor="w")
+        divider(system)
+        action(system, "检查更新", "检查 GitHub 上是否有新版便携包", self.check_version, "web")
+        divider(system)
+        action(system, "导出诊断", "保存版本、连接状态与异常摘要，不含画面和原始日志", self.export_diagnostics, "folder")
         first.invoke()
         win.update_idletasks()
         view.configure(height=max(p(300), stack.winfo_reqheight()))
-        self.center_window(win, width=628)
+        self.center_window(win, width=680)
+
+    def short_name(self, text, width, style):
+        font = ttk.Style(self).lookup(style, "font") or "TkDefaultFont"
+        def measure(value):
+            return int(self.tk.call("font", "measure", font, value))
+        if width <= 1 or measure(text) <= width:
+            return text
+        lo, hi = 0, len(text)
+        while lo+1 < hi:
+            mid = (lo+hi)//2
+            if measure(text[:mid]+"…") <= width:
+                lo = mid
+            else:
+                hi = mid
+        return text[:lo].rstrip()+"…"
+
+    def fit_device_names(self, _event):
+        for d in self.devices:
+            if self.tree.exists(d.serial):
+                self.tree.set(d.serial, "device", self.short_name(self.device_name(d),
+                              self.tree.column("device","width")-self.px(7), "Treeview"))
+
+    def fit_device_title(self, _event=None):
+        device = self.selected_device_silent()
+        if device:
+            title = self.short_name(self.device_name(device), self.device_title.winfo_width()-4,"Title.TLabel")
+            if title != self.device_title.cget("text"):
+                self.device_title.configure(text=title)
 
     def device_hover(self, event):
         row = self.tree.identify_row(event.y)
@@ -843,7 +900,7 @@ class Desktop:
         self._device_menu = menu = tk.Menu(self, tearoff=False, bd=0, relief="flat",
                                            bg=WHITE, fg=INK, activebackground="#e6efff",
                                            activeforeground=BLUE, font=(FONT, 10))
-        menu.add_command(label="  " + (device.model or serial)[:26], state="disabled")
+        menu.add_command(label="  " + self.device_name(device)[:26], state="disabled")
         menu.add_separator()
 
         def run(command):
@@ -869,6 +926,17 @@ class Desktop:
             menu.add_command(label=f"   {text}      ", image=icon(self, symbol, p(20)),
                              compound="left", command=lambda fn=command: run(fn))
         menu.add_separator()
+        page = self.projection_keys.page
+        if page and hasattr(page, "toggle_pass") and page.serial == serial:
+            menu.add_command(label="   关闭鼠标穿透" if page.options["passthrough"] else "   开启鼠标穿透",
+                             command=lambda: run(lambda: self.run_shortcut("passthrough")))
+        if serial in self.last_regions and self.running(self.processes, serial):
+            label = "恢复完整画面" if serial in self.crops else "恢复上次选区"
+            menu.add_command(label="   " + label, command=lambda: run(self.quick_crop))
+        menu.add_command(label="   设置设备别名", command=lambda: run(lambda: self.rename_device(device)))
+        menu.auto = tk.BooleanVar(menu, self.config_data["auto_mirror"].get(serial) is True)
+        menu.add_checkbutton(label="   连接后自动投屏", variable=menu.auto,
+                             command=lambda: run(lambda: self.save_auto(serial, menu.auto.get())))
         menu.show_bar = tk.BooleanVar(master=menu, value=serial not in self.sidebar.hidden)
         menu.add_checkbutton(label="   此设备的投屏侧栏", variable=menu.show_bar,
                              command=lambda: run(lambda: self.sidebar.set_enabled(serial, menu.show_bar.get())))
@@ -933,14 +1001,14 @@ class Desktop:
             self.restore_action.pack(side="right", before=self.device_title, padx=self.px(6))
         elif not mirror:
             self.restore_action.pack_forget()
-        self.quality_note.configure(text="下次生效" if mirror else "")
+        self.quality_note.configure(text="自动重投" if mirror else "")
         buttons = self.quick_buttons
         if getattr(self, "utilities_window", None) and self.utilities_window.winfo_exists():
             if self.utility_target != d:
                 self.utility_target = d
                 self.utility_feedback.configure(text="部分手机不支持剪贴板同步")
             if ready:
-                name = d.model or d.serial
+                name = self.device_name(d)
                 self.utility_device.configure(text=f"当前设备   {name}   ·   {d.transport}   ·   {d.serial}")
             else:
                 self.utility_device.configure(text="请先在主界面选择已连接并授权的手机")
@@ -985,17 +1053,21 @@ class Desktop:
                 title, details = "选择设备", "在左侧选择要投屏的手机。"
         else:
             self.config_data["last_device_serial"] = d.serial
-            title = d.model or d.serial
+            title = self.device_name(d)
             details = f"{d.transport}   ·   {d.serial}   ·   {STATES.get(d.state, d.state)}"
             if d.state == "unauthorized":
                 details = "请解锁手机，在调试授权弹窗中点“允许”。"
             elif d.state == "offline":
                 details = "设备离线，请重新插入数据线或重新连接 Wi-Fi。"
         self.device_title.configure(text=title)
+        if d and title != d.model and d.model:
+            details = d.model+"   ·   "+details
+        self.fit_device_title()
         self.device_details.configure(text=details)
         self.update_actions()
 
     def device_values(self, d):
         session = self.session_label(d.serial)
         state = STATES.get(d.state, d.state) if session == "空闲" else session.replace("投屏中 / 录制中", "投屏+录制")
-        return (d.model or d.serial, d.transport, state, "•••" if d.state == "device" else "")
+        name = self.short_name(self.device_name(d), self.tree.column("device","width")-self.px(7), "Treeview")
+        return (name, d.transport, state, "•••" if d.state == "device" else "")

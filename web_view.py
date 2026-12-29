@@ -29,6 +29,28 @@ ARTICLES = [
 ]
 
 
+TEMPLATES = {
+    "设计指南": ARTICLES,
+    "项目周报": [
+        ("本周进展", "本周工作概览", "本周重点是完成第一轮联调，并把测试反馈按影响范围归类。",
+         [("已完成", "交付核心流程，补齐界面在小尺寸设备上的适配。"),
+          ("进行中", "准备第二轮验收，复核已关闭的问题。"), ("待确认", "下周三确认上线窗口和回退安排。")]),
+        ("会议纪要", "项目例会", "议题包括阶段进展、交付依赖和需要协作的事项。",
+         [("设计", "周二交付更新后的组件清单。"), ("开发", "周三前完成预览环境部署。"), ("测试", "周五整理回归报告。")]),
+        ("任务清单", "下周安排", "按优先级安排工作，先处理影响交付的任务。",
+         [("高优先级", "完成版本验收和缺陷清理。"), ("中优先级", "整理新同事的环境配置文档。"), ("待排期", "归档调研记录。")])],
+    "阅读笔记": [
+        ("慢读", "留一点空白给思考", "读完一页，合上书，试着用自己的话说出刚才读到了什么。",
+         [("带着问题开始", "把今天想回答的一个问题写在纸上。读到相应段落时，留下简短批注。"),
+          ("回看", "第二天再看昨天的记录，划去已经不需要的部分。")]),
+        ("摘记", "观察日常的细节", "午后的光沿着窗框一点点挪动，桌上的阴影逐渐变短。",
+         [("街巷", "巷口那家面包店又开门了。清晨总能闻到烘烤的麦香。"), ("四季", "河岸的树先长出新叶，风从枝头经过，声音也换了。")]),
+        ("书单", "这个月想读的书", "换一个方向阅读，给已有的想法找一些新的参照。",
+         [("城市与建筑", "从每天走过的街道开始，观察公共空间怎样影响人的脚步。"),
+          ("自然观察", "了解几种附近常见的植物，记下第一次开花的时间。")])],
+}
+
+
 def dominant_color(samples):
     if not samples:
         return None
@@ -55,7 +77,11 @@ class WebView:
         self.video = mw.EmbeddedVideo(process, hwnd)
         self.window = win = tk.Toplevel(app, bg="#eef2f7")
         win.withdraw()
-        win.title("设计指南  ·  交互示例")
+        self.template = app.config_data.get("web_template")
+        if self.template not in TEMPLATES:
+            self.template = "设计指南"
+        self.articles = TEMPLATES[self.template]
+        win.title(self.template + "  ·  本地文档")
         win.iconphoto(False, *(icon(app, "web", size, "#ffffff", "#2459de") for size in (16, 32, 48)))
         win.protocol("WM_DELETE_WINDOW", close)
         p = app.px
@@ -84,7 +110,7 @@ class WebView:
             self.compact_header = False
             tabs = tk.Frame(header, bg="#e7ecf4", padx=p(10), pady=p(5))
             tabs.pack(fill="x")
-            for i, (title, *_) in enumerate(ARTICLES):
+            for i, (title, *_) in enumerate(self.articles):
                 link = tk.Button(tabs, text=title, bg="#e7ecf4", fg="#344964", activebackground="#ffffff",
                                  cursor="hand2", bd=0, padx=p(18), pady=p(4), anchor="w",
                                  command=lambda n=i: self.select(n))
@@ -102,7 +128,14 @@ class WebView:
             for label, delta in [("‹", -1), ("›", 1)]:
                 tk.Button(nav, text=label, font=("Segoe UI", 13), cursor="hand2", bd=0,
                           bg="white", fg="#405471", padx=p(7), pady=0,
-                          command=lambda d=delta: self.select((self.index+d) % len(ARTICLES))).pack(side="left")
+                          command=lambda d=delta: self.select((self.index+d) % len(self.articles))).pack(side="left")
+            self.template_button = tk.Menubutton(nav, text=self.template+" ▾", relief="flat", cursor="hand2",
+                                                  padx=p(6), pady=p(3))
+            menu = tk.Menu(self.template_button, tearoff=False)
+            for template in TEMPLATES:
+                menu.add_command(label=template, command=lambda n=template: self.set_template(n))
+            self.template_button.configure(menu=menu)
+            self.template_button.pack(side="left")
             self.nav = nav
             self.tabs = tabs
             self.colors = []
@@ -116,7 +149,7 @@ class WebView:
             for label, fn in (("点选", self.pick_color), ("一键取色", self.auto_color)):
                 tk.Button(nav, text=label, command=fn, cursor="hand2", bd=0,
                           padx=p(6), pady=p(3)).pack(side="right")
-            self.address = tk.Label(nav, anchor="w", bg="#f0f4f9", fg="#41516a", padx=p(14), pady=p(4),
+            self.address = tk.Label(nav, width=1, anchor="w", bg="#f0f4f9", fg="#41516a", padx=p(14), pady=p(4),
                                     font=("Microsoft YaHei UI", 9))
             self.address.pack(side="left", fill="x", expand=True, padx=p(8))
             self.address.bind("<Configure>", lambda _: self.update_address())
@@ -190,7 +223,7 @@ class WebView:
         if self.picker:
             self.picker.destroy()
             self.picker = None
-            self.address.configure(text="本地文档    /    设计指南    /    " + ARTICLES[self.index][0])
+            self.update_address()
 
     def pick_color(self):
         if self.picker:
@@ -531,13 +564,32 @@ class WebView:
         self.slot.update_idletasks()
         self.video.fit(self.slot)
 
+    def set_template(self, name):
+        self.template = name
+        self.articles = TEMPLATES[name]
+        self.template_button.configure(text=name+" ▾")
+        self.window.title(name + "  ·  本地文档")
+        for link, article in zip(self.links,self.articles):
+            link.configure(text=article[0])
+        self.app.config_data["web_template"] = name
+        self.app.save_config()
+        self.select(0)
+
     def select(self, index):
         self.index = index
-        name, title, intro, sections = ARTICLES[index]
+        name, title, intro, sections = self.articles[index]
         for i, btn in enumerate(self.links):
             btn.configure(bg=self.background if i == index else self.tab_color)
         self.update_address()
         text = f'<div class="tag">DESIGN NOTES　 /　0{index+1}</div><h1>{title}</h1><p>{intro}</p>'
+        if self.template == "项目周报":
+            text = f'<div class="tag">WEEKLY　/　{name}</div><h1>{title}</h1><p>{intro}</p>'
+            text += "".join(f'<div style="padding:12px 4px;border-bottom:1px solid #8295aa"><b>{h}</b><p>{v}</p></div>' for h,v in sections)
+            sections = []
+        elif self.template == "阅读笔记":
+            text = f'<div class="tag">随笔　·　{name}</div><h1>{title}</h1><blockquote>{intro}</blockquote>'
+            text += "".join(f'<h2>— {h}</h2><p>　　{v}</p>' for h,v in sections)
+            sections = []
         for i, (heading, paragraph) in enumerate(sections, 1):
             text += f'<h2>{i}. {heading}</h2><p>{paragraph}</p>'
         self.page.document.getElementById("article").innerHTML = text
@@ -545,8 +597,8 @@ class WebView:
 
     def update_address(self):
         width = self.address.winfo_width()
-        name = ARTICLES[self.index][0]
-        text = "本地文档    /    设计指南    /    " + name if width >= self.app.px(246) else (
+        name = self.articles[self.index][0]
+        text = "本地文档    /    " + self.template + "    /    " + name if width >= self.app.px(246) else (
             name if width >= self.app.px(100) else "")
         if self.address.cget("text") != text:
             self.address.configure(text=text)
@@ -559,8 +611,11 @@ class WebView:
         p = self.app.px
         ratio = self.video.ratio
         # The address is packed last and can shrink while all controls stay visible.
-        controls_width = self.tabs.winfo_reqwidth() + self.nav.winfo_reqwidth() - self.address.winfo_reqwidth()
-        compact = width >= controls_width + p(16)
+        # Do not measure the address or the two frames while changing their pack direction.
+        # Both receive transient sizes when Tk folds the toolbar.
+        controls_width = sum(widget.winfo_reqwidth() for group in (self.tabs,self.nav)
+                             for widget in group.winfo_children() if widget is not self.address)
+        compact = width >= controls_width + p(130)
         if compact != self.compact_header:
             self.compact_header = compact
             self.tabs.pack_configure(side="left" if compact else "top", fill="y" if compact else "x")
@@ -662,6 +717,9 @@ class MiniView:
         self.serial = next(s for s, proc in app.processes.items() if proc is process)
         self.video = mw.EmbeddedVideo(process, hwnd)
         self.video.trim = False
+        self.close_view = close
+        self.save_timer = None
+        self.marked = False
         self.options = mini_options(app, self.serial)
         self.work = mw.window_bounds(hwnd)[1]
         self.drag = self.timer = None
@@ -681,19 +739,38 @@ class MiniView:
             win.bind("<B1-Motion>", self.move)
             win.bind("<ButtonRelease-1>", self.release)
             win.bind("<Button-3>", lambda _: app.mini_settings())
-            win.bind("<Double-Button-1>", lambda _: app.restore_full_view(process)
-                     if vars(process).get("active_crop") else close())
+            win.bind("<Double-Button-1>", lambda _: close())
+            win.bind("<MouseWheel>", lambda e: self.zoom(1 if e.delta > 0 else -1))
+            win.bind("<Button-2>", lambda _: self.toggle_pass())
             self.layout()
             win.deiconify()
             win.update_idletasks()
             self.video.mount(self.slot)
             self.slot.bind("<Configure>", lambda _: self.video.fit(self.slot))
+            if isinstance(process.pid, int):
+                self.marked = bool(mw.user.SetPropW(mw.wt.HWND(hwnd), "MirrorDesk.Mini", mw.wt.HANDLE(1)))
             self.apply(self.options)
             win.focus_force()
             self.tick()
         except Exception:
             self.destroy()
             raise
+
+    def toggle_pass(self):
+        self.apply(dict(self.options, passthrough=not self.options["passthrough"]))
+        self.app.status.configure(text="迷你窗穿透已开启 · 设备菜单可关闭" if self.options["passthrough"]
+                                  else "迷你窗穿透已关闭")
+
+    def zoom(self, delta):
+        if not delta:
+            self.close_view()
+            return
+        _, _, width, _ = mini_bounds(self.work, self.video.ratio, self.options)
+        self.options["width"] = max(120,min(1600,width+delta*24))
+        self.layout()
+        if self.save_timer:
+            self.window.after_cancel(self.save_timer)
+        self.save_timer = self.window.after(360,self.save)
 
     def layout(self):
         x, y, w, h = mini_bounds(self.work, self.video.ratio, self.options, self.large)
@@ -733,6 +810,7 @@ class MiniView:
         self.save()
 
     def save(self):
+        self.save_timer = None
         self.app.config_data.setdefault("mini_windows", {})[self.serial] = {
             k:v for k,v in self.options.items() if k != "passthrough"}
         self.app.save_config()
@@ -748,6 +826,11 @@ class MiniView:
         self.timer = w.after(100, self.tick)
 
     def destroy(self):
+        if self.marked and mw.find_window(self.video.process)==self.video.hwnd:
+            mw.user.RemovePropW(mw.wt.HWND(self.video.hwnd), "MirrorDesk.Mini")
+        if self.save_timer:
+            self.window.after_cancel(self.save_timer)
+            self.save()
         if self.timer:
             self.window.after_cancel(self.timer)
         self.video.detach()

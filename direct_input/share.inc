@@ -119,6 +119,24 @@ static int md_wait(struct scrcpy *s, SDL_Event *event, struct md_bridge *b, cons
                 md_release(b,&s->controller);
                 InterlockedExchange(&b->mem[10],0);
             }
+            // Only the current mini host opts in. Leave normal phone scrolling unchanged.
+            if (s->screen.window && (event->type == SDL_EVENT_MOUSE_WHEEL ||
+                (event->type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
+                 event->button.button == SDL_BUTTON_LEFT && event->button.clicks == 2))) {
+                HWND hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(s->screen.window),
+                                                  SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+                if (hwnd && GetPropW(hwnd, L"MirrorDesk.Mini") && GetParent(hwnd)) {
+                    int delta = 0;
+                    if (event->type == SDL_EVENT_MOUSE_WHEEL) {
+                        if (!event->wheel.y) continue;
+                        delta = event->wheel.y > 0 ? 1 : -1;
+                        if (event->wheel.direction == SDL_MOUSEWHEEL_FLIPPED) delta = -delta;
+                    }
+                    fprintf(stdout, "MirrorDesk Mini: %d\n", delta);
+                    fflush(stdout);
+                    continue;
+                }
+            }
             return 1;
         }
     }

@@ -133,7 +133,9 @@ class Sidebar:
 
     def invoke(self, i, secondary=False):
         if self.select_target():
-            if secondary and self.actions[i][0] == "mini":
+            if secondary and self.actions[i][0] == "crop":
+                self.app.quick_crop()
+            elif secondary and self.actions[i][0] == "mini":
                 self.app.mini_settings()
             else:
                 self.actions[i][2]()
@@ -204,7 +206,7 @@ class Sidebar:
                 btn.idle_icons = btn.icons
                 btn.stop_icons = [icon(self.app, "stop", self.app.px(ICON_SIZE), ink, color) for color in (BASE, HOVER)]
             btn.dim = icon(self.app, symbol, self.app.px(ICON_SIZE), "#ffacb4" if symbol == "record" else "#ffffff", IDLE)
-            if symbol in ("camera", "mini"):
+            if symbol in ("camera", "mini", "crop"):
                 btn.bind("<ButtonPress-3>", lambda e, n=i: self.press(n, e))
                 btn.bind("<ButtonRelease-3>", lambda e, n=i: self.release(n, e))
             btn.configure(image=btn.icons[0])
@@ -282,7 +284,7 @@ class Sidebar:
         recording = self.app.running(self.app.recordings, self.serial)
         off = self.app.panel_off.get(self.serial, False)
         sharing = desktop_share.active(self.process)
-        state = x, y, sharing, row, inside, flip, off, recording, cropped, folded, on_left
+        state = x, y, row, inside, flip, off, recording, cropped, folded, on_left, sharing
         if self.last == state and win.winfo_ismapped():
             return
         self.last = state
