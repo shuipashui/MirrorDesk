@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, nextTick } from 'vue';
 import { encodeUtf8 } from '@yume-chan/adb';
-import client from '../Scrcpy/adb-client';
+import { useSession } from '../../session';
+const { client } = useSession();
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 
 const term = ref<HTMLDivElement | null>(null);
 
+let closePty: (() => void) | undefined;
 let terminal: Terminal | null = null;
 let fitAddon: FitAddon | null = null;
 let termResizeObserver: ResizeObserver | null = null;
@@ -29,6 +31,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+    closePty?.();
     termResizeObserver?.disconnect();
     termResizeObserver = null;
     terminal?.dispose();
@@ -37,6 +40,8 @@ onUnmounted(() => {
 });
 
 async function startTerminal() {
+    closePty?.();
+    closePty = undefined;
     termResizeObserver?.disconnect();
     termResizeObserver = null;
     if (terminal) {
@@ -79,6 +84,7 @@ async function startTerminal() {
         requestAnimationFrame(() => {
             fitTerminal();
         });
+        if (!term.value) return;
         termResizeObserver = new ResizeObserver(() => {
             fitTerminal();
         });
@@ -88,17 +94,22 @@ async function startTerminal() {
         return;
     }
 
+    const owner = terminal;
     const process = await client.device?.subprocess.shellProtocol!.pty();
     if (!process) {
         console.error('获取 subprocess 失败');
         return;
     }
 
+    const close = () => { void Promise.resolve(process.kill()).catch(() => {}); };
+    if (!terminal || terminal !== owner) return close();
+    closePty = close;
+
     process.output
         .pipeTo(
             new WritableStream({
                 write(chunk) {
-                    terminal?.write(chunk);
+                    owner.write(chunk);
                 },
             }) as any
         )

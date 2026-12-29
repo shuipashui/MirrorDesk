@@ -2,7 +2,8 @@
 import { ref, reactive, computed } from 'vue';
 import { PackageManager, type PackageManagerInstallOptions } from '@yume-chan/android-bin';
 import { createFileStream, WrapConsumableStream, ProgressStream } from '../Scrcpy/file';
-import client from '../Scrcpy/adb-client';
+import { useSession } from '../../session';
+const { client } = useSession();
 
 enum Stage {
     Uploading = '上传中',
@@ -116,7 +117,7 @@ const formatFileSize = (size: number) => {
 </script>
 
 <template>
-    <v-container class="pa-4 d-flex flex-column device-install-container" :class="{ 'px-16': $vuetify.display.lgAndUp }" style="height: 100%;">
+    <v-container class="pa-4 px-lg-16 d-flex flex-column device-install-container" style="height: 100%;">
         <v-row class="flex-grow-1 overflow-auto">
             <v-col cols="12" class="d-flex flex-column">
                 <v-hover v-slot="{ isHovering, props }">

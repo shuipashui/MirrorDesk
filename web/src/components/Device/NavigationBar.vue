@@ -2,12 +2,9 @@
 <script setup lang="ts">
 import { computed, ref, onMounted, onUnmounted } from 'vue';
 import { AndroidKeyCode, AndroidKeyEventAction, AndroidScreenPowerMode } from '@yume-chan/scrcpy';
-import state from '../Scrcpy/scrcpy-state';
-import client from '../Scrcpy/adb-client';
-import recorder from '../Scrcpy/recorder';
-
-
-import { hidden, saveShot } from '../../studio'
+import { useSession } from '../../session';
+const { state, recorder, studio } = useSession();
+const { hidden, saveShot } = studio;
 const props = defineProps({
     direction: {
         type: String,
@@ -75,9 +72,11 @@ function recording() {
     }
 }
 
-document.addEventListener('fullscreenchange', () => {
-    isFullscreen.value = !!document.fullscreenElement;
-});
+function fullscreenChanged() {
+    isFullscreen.value = !!document.fullscreenElement && document.fullscreenElement === state.fullScreenContainer;
+}
+onMounted(() => document.addEventListener('fullscreenchange', fullscreenChanged));
+onUnmounted(() => document.removeEventListener('fullscreenchange', fullscreenChanged));
 
 function toggleFullScreen() {
     if (!document.fullscreenElement) {
@@ -88,7 +87,7 @@ function toggleFullScreen() {
     } else {
         document.exitFullscreen();
     }
-    isFullscreen.value = !isFullscreen.value;
+
 }
 
 async function toggleScreen() {
@@ -105,42 +104,21 @@ async function toggleScreen() {
     }
 }
 
-const volumeUp = async () => {
-    state.fullScreenContainer.focus();
-    await state.scrcpy?.controller?.injectKeyCode({
-        action: AndroidKeyEventAction.Down,
-        keyCode: AndroidKeyCode.VolumeUp,
-        repeat: 0,
-        metaState: 0,
-    });
-    await state.scrcpy?.controller?.injectKeyCode({
-        action: AndroidKeyEventAction.Up,
-        keyCode: AndroidKeyCode.VolumeUp,
-        repeat: 0,
-        metaState: 0,
-    });
-};
+async function press(keyCode: AndroidKeyCode) {
+    const controller = state.scrcpy?.controller;
+    if (!controller) return;
+    state.fullScreenContainer?.focus({preventScroll:true});
+    for (const action of [AndroidKeyEventAction.Down, AndroidKeyEventAction.Up]) {
+        await controller.injectKeyCode({action,keyCode,repeat:0,metaState:0});
+    }
+}
 
-const volumeDown = async () => {
-    state.fullScreenContainer.focus();
-    await state.scrcpy?.controller?.injectKeyCode({
-        action: AndroidKeyEventAction.Down,
-        keyCode: AndroidKeyCode.VolumeDown,
-        repeat: 0,
-        metaState: 0,
-    });
-    await state.scrcpy?.controller?.injectKeyCode({
-        action: AndroidKeyEventAction.Up,
-        keyCode: AndroidKeyCode.VolumeDown,
-        repeat: 0,
-        metaState: 0,
-    });
-};
-
-const rotateDevice = () => {
-    state.fullScreenContainer.focus();
-    state.scrcpy.controller.rotateDevice();
-};
+function rotateView() {
+    state.rotation = (state.rotation + 1) % 4;
+}
+function rotatePhone() {
+    void state.scrcpy?.controller?.rotateDevice().catch(console.warn);
+}
 
 async function notificationPanel() {
     state.fullScreenContainer.focus();
@@ -156,75 +134,13 @@ async function notificationPanel() {
     }
 }
 
-function handlePointerDown(e) {
-    if (!state.scrcpy) return false;
-    if (e.button !== 0) return false;
-    state?.fullScreenContainer.focus();
-    e.preventDefault();
-    e.stopPropagation();
-    return true;
-}
-
-function handlePointerUp(e) {
-    if (!state.scrcpy) return false;
-    return e.button === 0;
-}
-
-function handleBackPointerDown(e) {
-    if (!handlePointerDown(e)) return;
-    state.scrcpy.controller.backOrScreenOn(AndroidKeyEventAction.Down);
-}
-
-function handleBackPointerUp(e) {
-    if (!handlePointerUp(e)) return;
-    state.scrcpy.controller.backOrScreenOn(AndroidKeyEventAction.Up);
-}
-
-function handleHomePointerDown(e) {
-    if (!handlePointerDown(e)) return;
-    state.scrcpy?.controller?.injectKeyCode({
-        action: AndroidKeyEventAction.Down,
-        keyCode: AndroidKeyCode.AndroidHome,
-        repeat: 0,
-        metaState: 0,
-    });
-}
-
-function handleHomePointerUp(e) {
-    if (!handlePointerUp(e)) return;
-    state.scrcpy?.controller?.injectKeyCode({
-        action: AndroidKeyEventAction.Up,
-        keyCode: AndroidKeyCode.AndroidHome,
-        repeat: 0,
-        metaState: 0,
-    });
-}
-
-function handleAppSwitchPointerDown(e) {
-    if (!handlePointerDown(e)) return;
-    state.scrcpy?.controller?.injectKeyCode({
-        action: AndroidKeyEventAction.Down,
-        keyCode: AndroidKeyCode.AndroidAppSwitch,
-        repeat: 0,
-        metaState: 0,
-    });
-}
-
-function handleAppSwitchPointerUp(e) {
-    if (!handlePointerUp(e)) return;
-    state.scrcpy?.controller?.injectKeyCode({
-        action: AndroidKeyEventAction.Up,
-        keyCode: AndroidKeyCode.AndroidAppSwitch,
-        repeat: 0,
-        metaState: 0,
-    });
-}
-
 type ToolbarButton = {
     icon: string;
     label: string;
     onClick: () => void;
     size?: string;
+    hint?: string;
+    secondary?: () => void;
     isActive?: boolean;
 };
 
@@ -246,14 +162,14 @@ const buttons = computed((): ToolbarButton[] => [
         label: '隐私模式',
         onClick: toggleScreen,
     },
-    { icon: 'mdi-screen-rotation', label: '旋转', size: '16', onClick: rotateDevice },
+    { icon: 'mdi-screen-rotation', label: '旋转', size: '16', onClick: rotateView, secondary: rotatePhone, hint: '旋转画面 90° · 右键请求手机旋转' },
     { icon: 'mdi-bell-outline', label: '通知栏', onClick: notificationPanel },
-    { icon: 'mdi-volume-plus', label: '音量 + ', onClick: volumeUp },
-    { icon: 'mdi-volume-minus', label: '音量 -', onClick: volumeDown },
+    { icon: 'mdi-volume-plus', label: '音量 + ', onClick: () => press(AndroidKeyCode.VolumeUp) },
+    { icon: 'mdi-volume-minus', label: '音量 -', onClick: () => press(AndroidKeyCode.VolumeDown) },
     {
         icon: 'mdi-power-standby',
         label: '电源',
-        onClick: () => client.device?.power?.powerButton(),
+        onClick: () => press(AndroidKeyCode.Power),
     },
 ]);
 </script>
@@ -263,13 +179,15 @@ const buttons = computed((): ToolbarButton[] => [
         <slot />
 
         <div class="toolbar-wrap">
-            <div class="toolbar" tabindex="1" :class="className">
+            <div class="toolbar" :class="className">
                 <button
                     v-for="(button, index) in buttons.filter(b => !hidden.includes(b.label))"
                     :key="index"
                     class="tb-btn"
                     :class="{ 'tb-btn--active': button.isActive }"
-                    :title="button.label"
+                    :title="button.hint || button.label"
+                    :aria-label="button.label"
+                    @contextmenu.prevent="button.secondary?.()"
                     @click="button.onClick"
                 >
                     <v-icon
@@ -284,8 +202,7 @@ const buttons = computed((): ToolbarButton[] => [
                 <button
                     class="tb-btn"
                     title="返回"
-                    @mousedown="handleBackPointerDown"
-                    @mouseup="handleBackPointerUp"
+                    @click="press(AndroidKeyCode.AndroidBack)"
                 >
                     <v-icon size="18">mdi-arrow-left</v-icon>
                 </button>
@@ -293,8 +210,7 @@ const buttons = computed((): ToolbarButton[] => [
                 <button
                     class="tb-btn"
                     title="桌面"
-                    @mousedown="handleHomePointerDown"
-                    @mouseup="handleHomePointerUp"
+                    @click="press(AndroidKeyCode.AndroidHome)"
                 >
                     <v-icon size="18">mdi-circle-outline</v-icon>
                 </button>
@@ -302,8 +218,7 @@ const buttons = computed((): ToolbarButton[] => [
                 <button
                     class="tb-btn"
                     title="菜单"
-                    @mousedown="handleAppSwitchPointerDown"
-                    @mouseup="handleAppSwitchPointerUp"
+                    @click="press(AndroidKeyCode.AndroidAppSwitch)"
                 >
                     <v-icon size="18">mdi-square-outline</v-icon>
                 </button>
@@ -314,12 +229,16 @@ const buttons = computed((): ToolbarButton[] => [
 
 <style scoped>
 .nav-root {
+    max-height: 100%;
+    flex: none;
+    overflow: auto;
     display: flex;
     flex-direction: column;
     align-items: center;
 }
 
 .toolbar-wrap {
+    flex: none;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -332,6 +251,7 @@ const buttons = computed((): ToolbarButton[] => [
     padding: 4px;
     background: rgb(var(--v-theme-surface));
     border: 1px solid var(--border);
+    border-radius: 12px;
 }
 
 .tb-btn {
@@ -345,7 +265,7 @@ const buttons = computed((): ToolbarButton[] => [
     cursor: pointer;
     color: rgba(24, 24, 27, 0.7);
     transition: background 0.15s ease, color 0.15s ease;
-    outline: none;
+    flex-shrink: 0;
     padding: 0;
 }
 

@@ -8,3 +8,6 @@ No PANDAPERF proprietary code included.
 scrcpy-server v3.3.3, Genymobile and contributors, Apache License 2.0
 https://github.com/Genymobile/scrcpy/releases/tag/v3.3.3
 See LICENSE.txt and third-party.txt for license texts.
+MirrorDesk's optional HID server modifies scrcpy 3.3.3 Controller.java
+and adds MirrorTouch.java for direct touchscreen, navigation and paste.
+Source and rebuild script: https://github.com/shuipashui/MirrorDesk/tree/main/direct_input

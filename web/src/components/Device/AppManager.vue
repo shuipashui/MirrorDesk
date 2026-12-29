@@ -174,7 +174,8 @@ import { ref, onMounted, watch } from 'vue';
 import DeviceInstall from './DeviceInstall.vue';
 import { PackageManager } from "@yume-chan/android-bin";
 import type { PackageManagerListPackagesResult } from "@yume-chan/android-bin";
-import client from '../Scrcpy/adb-client';
+import { useSession } from '../../session';
+const { client } = useSession();
 import { saveAs } from 'file-saver';
 
 interface ExtendedPackageInfo extends PackageManagerListPackagesResult {

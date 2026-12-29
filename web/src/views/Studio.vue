@@ -1,7 +1,8 @@
 <script setup>
 import { ref, watch, onUnmounted, nextTick } from "vue";
-import state from "../components/Scrcpy/scrcpy-state";
-import {
+import { useSession } from "../session";
+const { state, studio, phone } = useSession();
+const {
   hidden,
   shots,
   selected,
@@ -14,7 +15,7 @@ import {
   stop,
   reset,
   replay,
-} from "../studio";
+} = studio;
 import { saveAs } from "file-saver";
 const quality = ref("normal"),
   text = ref("");
@@ -89,6 +90,9 @@ function sample() {
 }
 timer = setInterval(sample, 1000);
 function open() {
+  try {
+    quality.value = localStorage.getItem("md:quality") || "normal";
+  } catch {}
   sample();
   dialog.value.showModal();
   load();
@@ -239,8 +243,7 @@ function region() {
     !box.value ||
     selected.value?.session !== state.scrcpy ||
     state.width !== image.width ||
-    state.height !== image.height ||
-    state.rotation
+    state.height !== image.height
   ) {
     notice.value = "请用当前方向的完整投屏截图重新框选";
     return;
@@ -297,14 +300,17 @@ function series(i) {
     <v-icon size="17">mdi-view-grid-outline</v-icon> 工具
   </button>
   <dialog ref="dialog" aria-label="工具工作台">
+    <div v-if="phone" class="owner">
+      {{ phone.name || "Android 手机" }} · {{ phone.serial }}
+    </div>
     <header>
       <button
         v-for="t of ['截图', '手势', '性能', '工具栏', '输入']"
         :class="{ on: t === tab }"
         @click="tab = t"
       >
-        {{ t }}</button
-      >
+        {{ t }}
+      </button>
       <button disabled class="remote" title="远程分享尚未开放">
         <v-icon size="16">mdi-cast</v-icon> 远程分享 · 筹备中
       </button>
@@ -404,7 +410,7 @@ function series(i) {
       <h2>手势录制</h2>
       <p>
         只记录投屏区的单指点击、长按和滑动，最多 4000
-        个触控事件。新录制覆盖上一次。切换设备后清空，按 Esc 停止。
+        个触控事件。新录制覆盖上一次。断开这台手机后清空，按 Esc 停止。
       </p>
       <div class="row">
         <button
@@ -538,6 +544,12 @@ dialog label {
   background: #ad3442;
   color: white;
 }
+.owner {
+  margin: 0 0 10px;
+  font-size: 13px;
+  color: #37685d;
+  overflow-wrap: anywhere;
+}
 dialog {
   margin: auto;
   width: min(840px, 96vw);
@@ -565,7 +577,13 @@ header {
   border-bottom: 1px solid #e7eeeb;
   padding-bottom: 14px;
 }
-dialog button.remote:disabled {opacity: 1; color: #677473; background: #f4f6f6; font-weight: 400; cursor: not-allowed;}
+dialog button.remote:disabled {
+  opacity: 1;
+  color: #677473;
+  background: #f4f6f6;
+  font-weight: 400;
+  cursor: not-allowed;
+}
 .end {
   margin-left: auto;
 }

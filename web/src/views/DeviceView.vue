@@ -1,245 +1,47 @@
-<!-- Modified by MirrorDesk for local USB workbench -->
-<script setup>
-import { ref, computed, onMounted, onUnmounted, shallowRef, watch } from "vue";
-import { useDisplay } from "vuetify";
+<!-- Modified by MirrorDesk for simultaneous USB devices. -->
+<script setup lang="ts">
+import { ref, shallowRef, provide } from "vue";
 import PairedDevices from "../components/Device/PairedDevices.vue";
 import logo from "../assets/logo.svg";
-import DeviceShell from "../components/Device/DeviceShell.vue";
-import DeviceLogcat from "../components/Device/DeviceLogcat.vue";
-import DeviceInfo from "../components/Device/DeviceInfo.vue";
 import Studio from "./Studio.vue";
 import Welcome from "./Welcome.vue";
-import VideoContainer from "../components/Device/VideoContainer.vue";
-import NavigationBar from "../components/Device/NavigationBar.vue";
-import state from "../components/Scrcpy/scrcpy-state";
-import AppManager from "../components/Device/AppManager.vue";
-const studio = ref(null); const supported = !!navigator.usb && !!window.VideoDecoder
-
-const { width } = useDisplay();
-/** 宽屏下是否具备显示右侧栏的条件 */
-const canShowRightPanel = computed(() => connected.value && width.value >= 960);
-/** 用户手动收起右侧工具栏 */
-const rightPanelCollapsed = ref(true);
-/** 实际是否显示右侧栏与分隔条 */
-const layoutShowsRightPanel = computed(
-  () => canShowRightPanel.value && !rightPanelCollapsed.value
-);
-
-const containerSize = ref({ width: 0, height: 0 });
-const userSetLeftPanelWidth = ref(560);
-const leftPanelWidth = computed(() => {
-  if (!layoutShowsRightPanel.value) {
-    return containerSize.value.width > 0 ? containerSize.value.width : width.value;
-  }
-  return userSetLeftPanelWidth.value;
-});
-
-/** 小屏/单栏时用 100% 宽度，避免列布局下内联 px 与 flex 高度链断裂导致投屏区高度为 0 */
-const leftPanelOuterStyle = computed(() => {
-  if (!layoutShowsRightPanel.value) {
-    return { width: "100%", boxSizing: "border-box" };
-  }
-  return { width: `${userSetLeftPanelWidth.value}px` };
-});
-
-const rightPanelWidth = computed(() =>
-  Math.max(300, containerSize.value.width - leftPanelWidth.value - 16)
-);
-const isResizing = ref(false);
-const startX = ref(0);
-const startWidth = ref(0);
-
-const deviceMeta = shallowRef(undefined);
-const connected = ref(false);
-const tab = ref(0);
-
-const isHorizontalLayout = computed(() => {
-  return containerSize.value.width > leftPanelWidth.value + 200;
-});
-
-const handleDisconnected = () => {
-  connected.value = false;
-  deviceMeta.value = undefined;
-};
-
-const onPairDevice = (device) => {
-  deviceMeta.value = device;
-};
-
-const handleConnectionStatus = (status) => {
-  if (status) updateContainerSize();
-  connected.value = status;
-  requestAnimationFrame(updateContainerSize);
-  if (!status) {
-    handleDisconnected();
-  }
-};
-
-const startResize = (e) => {
-  if (!layoutShowsRightPanel.value) return;
-  isResizing.value = true;
-  startX.value = e.clientX || e.touches[0].clientX;
-  startWidth.value = userSetLeftPanelWidth.value;
-  document.addEventListener("mousemove", resize);
-  document.addEventListener("touchmove", resize);
-  document.addEventListener("mouseup", stopResize);
-  document.addEventListener("touchend", stopResize);
-};
-
-const resize = (e) => {
-  if (!isResizing.value) return;
-  const clientX = e.clientX || e.touches[0]?.clientX;
-  const diff = clientX - startX.value;
-  userSetLeftPanelWidth.value = Math.max(
-    300,
-    Math.min(startWidth.value + diff, containerSize.value.width - 300)
-  );
-};
-
-const stopResize = () => {
-  isResizing.value = false;
-  document.removeEventListener("mousemove", resize);
-  document.removeEventListener("touchmove", resize);
-  document.removeEventListener("mouseup", stopResize);
-  document.removeEventListener("touchend", stopResize);
-};
-
-const containerRef = ref(null);
-const DeviceContainerRef = ref(null);
-const videoWrapperRef = ref(null);
-
-const containerDimensions = computed(() => {
-  /** 与 `.device-container` 中导航列宽 + gap 一致，无额外水平内边距 */
-  const navColumnWidth = 56;
-  const videoNavGap = 4;
-  const canvasBorderTotal = 6;
-
-  return {
-    width:
-      leftPanelWidth.value - (navColumnWidth + videoNavGap + canvasBorderTotal),
-    height: containerSize.value.height - canvasBorderTotal,
-  };
-});
-
-watch(
-  () => containerDimensions.value,
-  (newDimensions) => {
-    if (videoWrapperRef.value) {
-      videoWrapperRef.value.style.width = `${newDimensions.width}px`;
-      videoWrapperRef.value.style.height = `${newDimensions.height}px`;
-      state.updateVideoContainer();
-    }
-  },
-  { immediate: true }
-);
-
-const updateContainerSize = () => {
-  if (containerRef.value) {
-    const rect = containerRef.value.getBoundingClientRect();
-    containerSize.value = {
-      width: rect.width,
-      height: rect.height,
-    };
-    if (videoWrapperRef.value) {
-      videoWrapperRef.value.style.width = `${containerDimensions.value.width}px`;
-      videoWrapperRef.value.style.height = `${containerDimensions.value.height}px`;
-      if (state.running) {
-        state.updateVideoContainer();
-      }
-    }
-  }
-};
-
-const ensureContainerSize = () => {
-  return new Promise(resolve => {
-    const checkSize = () => {
-      updateContainerSize();
-      if (containerSize.value.width > 0 && containerSize.value.height > 0) {
-        resolve();
-      } else {
-        requestAnimationFrame(checkSize);
-      }
-    };
-    checkSize();
-  });
-};
-
-onMounted(async () => {
-  await ensureContainerSize();
-  window.addEventListener('resize', updateContainerSize);
-});
-
-onUnmounted(() => {
-  stopResize();
-  window.removeEventListener("resize", updateContainerSize);
-});
-
-watch(
-  () => document.fullscreenElement,
-  (newValue) => {
-    if (!newValue) {
-      setTimeout(updateContainerSize, 100);
-    }
-  }
-);
-
-watch(width, (newWidth, oldWidth) => {
-  if (newWidth < 960 && oldWidth >= 960) {
-    userSetLeftPanelWidth.value = newWidth;
-  } else if (newWidth >= 960 && oldWidth < 960) {
-    userSetLeftPanelWidth.value = 450;
-  }
-});
-
-const tabs = [
-  { title: "基础信息", icon: "mdi-information-outline", component: DeviceInfo },
-  { title: "应用管理", icon: "mdi-package-variant-closed", component: AppManager },
-  { title: "终端", icon: "mdi-console", component: DeviceShell },
-  { title: "Logcat", icon: "mdi-text-box-search-outline", component: DeviceLogcat },
-];
-
-const pairedDevicesRef = ref(null);
-
-const handleAddDevice = () => {
-  pairedDevicesRef.value?.handleAddDevice();
-};
+import DevicePane from "./DevicePane.vue";
+import { createSession, sessionKey, type Session } from "../session";
+const picker = ref(),
+  studio = ref(),
+  focused = ref<number>();
+const supported = !!navigator.usb && !!window.VideoDecoder;
+const sessions = shallowRef<Session[]>([]);
+provide(sessionKey, createSession());
+function update(next: Session[]) {
+  if (
+    next.length > sessions.value.length ||
+    next.length < 2 ||
+    !next.some((s) => s.id === focused.value)
+  )
+    focused.value = undefined;
+  sessions.value = next;
+}
 </script>
-
 <template>
-  <v-app-bar
-    flat
-    height="48"
-    color="surface"
-    class="top-bar"
-    app
-  >
-    <div class="bar-inner">
-      <v-img
-        :src="logo"
-        max-width="22"
-        max-height="22"
-        class="flex-shrink-0"
-      />
-      <span class="brand-name">MirrorDesk</span>
-      <div class="bar-devices">
-        <PairedDevices
-          ref="pairedDevicesRef"
-          @pair-device="onPairDevice"
-          @update-connection-status="handleConnectionStatus"
-        />
+  <v-app-bar flat height="48" color="surface">
+    <div class="bar">
+      <img :src="logo" alt="" width="22" height="22" />
+      <strong>MirrorDesk</strong>
+      <div class="devices">
+        <PairedDevices ref="picker" @sessions="update" />
       </div>
-      <Studio ref="studio" :connected="connected" />
-
-      <v-btn
-        v-if="canShowRightPanel"
-        variant="text" size="small"
-        :title="rightPanelCollapsed ? '展开侧栏' : '收起侧栏'"
-        @click="rightPanelCollapsed = !rightPanelCollapsed; $nextTick(updateContainerSize)"
+      <button
+        class="add"
+        v-if="sessions.length"
+        @click="picker.handleAddDevice()"
+        title="添加 USB 设备"
       >
-        设备管理<v-icon size="20">
-          {{ rightPanelCollapsed ? 'mdi-chevron-double-left' : 'mdi-chevron-double-right' }}
-        </v-icon>
-      </v-btn>
+        <v-icon size="18">mdi-plus</v-icon>添加设备
+      </button>
+      <div v-show="!sessions.length">
+        <Studio ref="studio" :connected="false" />
+      </div>
       <v-btn
         icon
         variant="text"
@@ -254,393 +56,104 @@ const handleAddDevice = () => {
       </v-btn>
     </div>
   </v-app-bar>
-
-  <v-main class="main-area">
-    <div
-      ref="containerRef"
-      class="layout"
-      :class="{ 'horizontal-layout': isHorizontalLayout }"
-    >
-      <div class="left-panel" :style="leftPanelOuterStyle">
-        <div class="panel-card">
-          <div class="panel-inner">
-            <div
-              v-if="connected"
-              ref="DeviceContainerRef"
-              class="device-container"
-            >
-              <div
-                ref="videoWrapperRef"
-                class="video-wrapper"
-                :style="{
-                  width: `${containerDimensions.width}px`,
-                  height: `${containerDimensions.height}px`
-                }"
-              >
-                <VideoContainer @failure="pairedDevicesRef?.streamFailure($event)" />
-              </div>
-              <div class="navigation-wrapper">
-                <NavigationBar />
-              </div>
-            </div>
-            <Welcome v-else @studio="studio.open()" :supported="supported" @connect="handleAddDevice" />
-          </div>
-        </div>
-      </div>
-      <div
-        v-if="layoutShowsRightPanel"
-        class="resizer"
-        @mousedown="startResize"
-        @touchstart="startResize"
+  <v-main>
+    <div class="stage" v-if="!sessions.length">
+      <Welcome
+        @studio="studio.open()"
+        :supported="supported"
+        @connect="picker.handleAddDevice()"
       />
-      <div
-        v-if="layoutShowsRightPanel"
-        class="right-panel"
-        :style="{ width: rightPanelWidth + 'px' }"
-      >
-        <div class="panel-card right-card">
-          <template v-if="connected">
-            <div class="tab-bar">
-              <button
-                v-for="(item, index) in tabs"
-                :key="index"
-                :class="['tab-item', { active: tab === index }]"
-                @click="tab = index"
-              >
-                <v-icon size="14">{{ item.icon }}</v-icon>
-                <span>{{ item.title }}</span>
-              </button>
-            </div>
-            <v-window v-model="tab" class="tab-content">
-              <v-window-item
-                v-for="(item, index) in tabs"
-                :key="index"
-                :value="index"
-              >
-                <component :is="item.component" :device-meta="deviceMeta" />
-              </v-window-item>
-            </v-window>
-          </template>
-
-        </div>
-      </div>
+    </div>
+    <div
+      v-else
+      class="stage grid"
+      :class="{
+        multi: sessions.length > 1 && !focused,
+        many: sessions.length > 4,
+      }"
+    >
+      <DevicePane
+        v-for="s in sessions"
+        :key="s.id"
+        v-show="!focused || focused === s.id"
+        :session="s"
+        :multi="sessions.length > 1"
+        :focused="s.id === focused"
+        @focus="focused = focused ? undefined : s.id"
+        @disconnect="picker?.disconnect(s, $event)"
+      />
     </div>
   </v-main>
-
 </template>
-
-<style lang="scss" scoped>
-.top-bar {
-  border-bottom: 1px solid var(--border) !important;
-}
-
-.bar-inner {
+<style scoped>
+.bar,
+.devices,
+.add {
   display: flex;
   align-items: center;
-  flex-grow: 1;
   gap: 8px;
+}
+.bar {
+  width: 100%;
   padding: 0 12px;
-  max-width: 100%;
-}
-
-.brand-name {
   font-size: 13px;
-  font-weight: 700;
   letter-spacing: 0.04em;
-  color: rgba(24, 24, 27, 0.85);
-  white-space: nowrap;
-  user-select: none;
+  height: 100%;
+  border-bottom: 1px solid #e2ebe8;
 }
-
-.bar-devices {
-  flex: 1 1 auto;
+.devices {
   min-width: 0;
-  display:flex;
-}
-
-.cta-btn {
-  display: inline-flex;
-  align-items: center;
-  padding: 6px 14px;
-  font-size: 12px;
-  font-weight: 600;
-  color: #fff;
-  background: var(--cta-bg);
-  text-decoration: none;
-  white-space: nowrap;
-  transition: all 0.2s ease;
-  letter-spacing: 0.01em;
-  line-height: 1;
-
-  &:hover {
-    background: var(--cta-hover);
-    box-shadow: 0 4px 12px rgba(99, 102, 241, 0.3);
-    transform: translateY(-1px);
-  }
-}
-
-.main-area {
-  background: rgb(var(--v-theme-background));
-}
-
-.layout {
-  display: flex;
-  height: calc(100vh - 48px);
-  overflow: hidden;
-
-  &.horizontal-layout {
-    flex-direction: row;
-  }
-}
-
-.left-panel {
-  min-width: 200px;
-  max-width: 100%;
-  overflow: hidden;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  box-sizing: border-box;
-}
-
-.right-panel {
-  flex: 1 1 0;
-  min-width: 300px;
-  min-height: 0;
-  padding: 0 4px 6px 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.panel-card {
-  background: rgb(var(--v-theme-surface));
-  border: 1px solid var(--border);
-  flex: 1 1 0;
-  min-height: 0;
-  overflow: hidden;
-}
-
-.panel-inner {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  height: 100%;
-  padding: 0;
-  box-sizing: border-box;
-}
-
-.right-card {
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.tab-bar {
-  flex-shrink: 0;
-  display: flex;
-  align-items: stretch;
-  border-bottom: 1px solid var(--border);
-  background: rgb(var(--v-theme-surface));
-  height: 36px;
-}
-
-.tab-item {
   flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  padding: 0 8px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--muted);
-  border: none;
-  background: none;
-  cursor: pointer;
-  position: relative;
-  transition: color 0.15s ease;
+}
+.add {
   white-space: nowrap;
-
-  &:hover {
-    color: rgba(24, 24, 27, 0.85);
-    background: rgba(24, 24, 27, 0.03);
-  }
-
-  &.active {
-    color: rgb(var(--v-theme-primary));
-
-    &::after {
-      content: '';
-      position: absolute;
-      bottom: 0;
-      left: 16px;
-      right: 16px;
-      height: 2px;
-      background: rgb(var(--v-theme-primary));
-      
-    }
-  }
-}
-
-.tab-content {
-  position: relative;
-  flex: 1 1 0;
-  min-height: 0;
-
-  :deep(.v-window__container) {
-    position: absolute !important;
-    inset: 0;
-  }
-
-  :deep(.v-window-item) {
-    height: 100%;
-    min-height: 0;
-    overflow: hidden;
-    display: flex;
-    flex-direction: column;
-    padding: 0;
-    margin: 0;
-  }
-
-  :deep(.v-window-item > *) {
-    flex: 1 1 0;
-    min-height: 0;
-    min-width: 0;
-  }
-}
-
-.resizer {
-  flex-shrink: 0;
-  align-self: stretch;
-  width: 6px;
-  margin: 10px 0;
-  box-sizing: border-box;
-  cursor: col-resize;
-  display: flex;
-  justify-content: center;
-  align-items: stretch;
-  user-select: none;
-  touch-action: none;
-
-  &::before {
-    content: '';
-    width: 1px;
-    flex-shrink: 0;
-    background-color: var(--border-hover);
-    transition: width 0.12s ease, background-color 0.12s ease;
-  }
-
-  &:hover::before,
-  &:active::before {
-    width: 2px;
-    background-color: rgba(24, 24, 27, 0.22);
-  }
-}
-
-.empty-state-wrap {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 100%;
-  height: 100%;
-}
-
-.empty-state {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  background: rgb(var(--v-theme-background));
-  text-align: center;
-  gap: 8px;
-  width: 100%;
-  height: 100%;
-}
-
-.empty-state-icon {
-  margin-bottom: 8px;
-}
-
-.power-btn {
-  transition: box-shadow 0.2s ease;
-
-  &:hover {
-    box-shadow: 0 4px 16px rgba(24, 24, 27, 0.12);
-  }
-}
-
-.empty-state-title {
-  font-size: 16px;
+  letter-spacing: 0;
+  padding: 7px 12px;
+  background: #e8f5f0;
+  color: #176555;
   font-weight: 600;
-  color: rgba(24, 24, 27, 0.85);
-  margin: 0;
-}
-
-.empty-state-desc {
-  font-size: 13px;
-  color: var(--muted);
-  margin: 0;
-  max-width: 260px;
-}
-
-.device-container {
-  display: flex;
-  flex-direction: row;
-  width: 100%;
-  height: 100%;
-  padding: 0;
+  border-radius: 9px;
   gap: 4px;
-  box-sizing: border-box;
-  background: transparent;
 }
-
-.video-wrapper {
-  position: relative;
-  flex: 1;
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  background: transparent;
-  overflow: visible;
-  box-sizing: border-box;
-  transition: none !important;
+.add:hover {
+  background: #d6eee7;
 }
-
-.navigation-wrapper {
-  max-height:100%;overflow-y:auto;
-  width: 56px;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0;
-  background: transparent;
+.stage {
+  height: calc(100dvh - 48px);
+  overflow: auto;
 }
-
-@media (max-width: 959px) {
-  .layout {
-    flex-direction: column;
-    min-height: 0;
+.grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-auto-rows: minmax(300px, 1fr);
+  padding: 10px;
+  gap: 10px;
+  background: #ecf3f1;
+}
+@media (min-width: 720px) {
+  .multi {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-
-  .left-panel {
-    flex: 1 1 0;
-    min-height: 0;
-    max-width: 100%;
-    padding: 0;
+}
+@media (min-width: 1230px) {
+  .multi.many {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
-
-  .right-panel {
-    padding: 0 6px 10px;
+}
+@media (max-width: 719px) {
+  .grid {
+    padding: 5px;
+    gap: 6px;
   }
-
-  .resizer {
+  .multi {
+    grid-auto-rows: minmax(380px, 1fr);
+  }
+  .bar strong {
     display: none;
   }
+  .bar {
+    gap: 5px;
+    padding: 0 5px;
+  }
 }
-
 </style>
-
-<style scoped> @media(max-width:580px){.brand-name,.bar-inner a{display:none}.bar-inner{padding:0 5px;gap:3px}} </style>

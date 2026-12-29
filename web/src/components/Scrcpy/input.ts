@@ -1,6 +1,6 @@
 // Modified by MirrorDesk: current key metadata and reliable modifier release.
 import type { AdbScrcpyClient, AdbScrcpyOptions3_3_3 } from '@yume-chan/adb-scrcpy';
-// import { AoaHidDevice, HidKeyCode, HidKeyboard } from '@yume-chan/aoa';
+import { HidKeyCode, HidKeyboard } from '@yume-chan/aoa';
 import { type Disposable } from '@yume-chan/event';
 import { AndroidKeyCode, AndroidKeyEventAction, AndroidKeyEventMeta } from '@yume-chan/scrcpy';
 
@@ -157,43 +157,41 @@ export class ScrcpyKeyboardInjector implements KeyboardInjector {
         // do nothing
     }
 }
-// export class AoaKeyboardInjector implements KeyboardInjector {
-//     // eslint-disable-next-line no-undef
-//     public static async register(device: USBDevice): Promise<AoaKeyboardInjector> {
-//         const keyboard = await AoaHidDevice.register(device, 0, HidKeyboard.DESCRIPTOR);
-//         return new AoaKeyboardInjector(keyboard);
-//     }
-//
-//     private readonly aoaKeyboard: AoaHidDevice;
-//     private readonly hidKeyboard: HidKeyboard = new HidKeyboard();
-//
-//     public constructor(aoaKeyboard: AoaHidDevice) {
-//         this.aoaKeyboard = aoaKeyboard;
-//     }
-//
-//     public async down(key: string): Promise<void> {
-//         const keyCode = HidKeyCode[key as keyof typeof HidKeyCode];
-//         if (!keyCode) {
-//             return;
-//         }
-//
-//         this.hidKeyboard.down(keyCode);
-//     }
-//
-//     public async up(key: string): Promise<void> {
-//         const keyCode = HidKeyCode[key as keyof typeof HidKeyCode];
-//         if (!keyCode) {
-//             return;
-//         }
-//
-//         this.hidKeyboard.up(keyCode);
-//     }
-//
-//     public async reset(): Promise<void> {
-//         this.hidKeyboard.reset();
-//     }
-//
-//     public async dispose(): Promise<void> {
-//         await this.aoaKeyboard.unregister();
-//     }
-// }
+
+// IDs 60–62 belong to MirrorTouch. Each control socket owns its keyboard.
+export class HidKeyboardInjector implements KeyboardInjector {
+    private readonly keyboard = new HidKeyboard();
+    private readonly id = 63;
+    constructor(private readonly client: Client) {}
+    async open() {
+        await this.client.controller.uHidCreate({
+            id: this.id, vendorId: 0, productId: 0, name: 'MirrorDesk Keyboard',
+            data: HidKeyboard.DESCRIPTOR,
+        });
+    }
+    private report() {
+        const data = new Uint8Array(HidKeyboard.REPORT_SIZE);
+        this.keyboard.updateReport(data);
+        return this.client.controller.uHidInput({ id:this.id, data });
+    }
+    async down(key:string) {
+        const code = HidKeyCode[key];
+        if (typeof code !== 'number') return;
+        this.keyboard.down(code);
+        await this.report();
+    }
+    async up(key:string) {
+        const code = HidKeyCode[key];
+        if (typeof code !== 'number') return;
+        this.keyboard.up(code);
+        await this.report();
+    }
+    async reset() {
+        this.keyboard.reset();
+        await this.report();
+    }
+    dispose() {
+        // scrcpy closes all UHID devices on controller shutdown.
+        this.keyboard.reset();
+    }
+}

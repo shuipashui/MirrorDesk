@@ -2,20 +2,41 @@
 <script setup lang="ts">
 import { ref, shallowRef, computed, onMounted, onUnmounted } from "vue";
 import type { AdbDaemonWebUsbDevice as Phone } from "@yume-chan/adb-daemon-webusb";
-import client from "../Scrcpy/adb-client";
+import client, { AdbClient } from "../Scrcpy/adb-client";
 import { diagnose, retryTarget, type Stage } from "../Scrcpy/connection";
-import recorder from "../Scrcpy/recorder";
+import { createSession, type Session } from "../../session";
 import DeviceGuide from "./DeviceGuide.vue";
 
-const emit = defineEmits(["pair-device", "update-connection-status"]);
+const emit = defineEmits<{ sessions: [sessions: Session[]] }>();
 const open = ref(false),
   refreshing = ref(false),
   copied = ref(false);
 const phones = shallowRef<Phone[]>([]);
-const active = shallowRef<Phone>(),
-  target = shallowRef<Phone>();
+const sessions = shallowRef<Session[]>([]);
+const target = shallowRef<Phone>();
+const active = computed(() => sessions.value[0]?.phone);
+const sessionFor = (phone: Phone) =>
+  sessions.value.find((s) => same(s.phone, phone));
+const closing = new Set<USBDevice>();
+const modes = new WeakMap<USBDevice, string>();
+function inputMode(phone: Phone) {
+  if (modes.has(phone.raw)) return modes.get(phone.raw);
+  try {
+    if (phone.raw.serialNumber)
+      return localStorage.getItem("md:input:" + phone.serial) || "auto";
+  } catch {}
+  return "auto";
+}
+function setMode(phone: Phone, event: Event) {
+  const mode = (event.target as HTMLSelectElement).value;
+  modes.set(phone.raw, mode);
+  try {
+    if (phone.raw.serialNumber)
+      localStorage.setItem("md:input:" + phone.serial, mode);
+  } catch {}
+}
 const issue = ref<ReturnType<typeof diagnose>>();
-const phase = ref<"idle" | "choose" | "usb" | "auth" | "closing">("idle");
+const phase = ref<"idle" | "choose" | "usb" | "auth">("idle");
 const busy = computed(() => phase.value !== "idle");
 const supported = client.isSupportedWebUsb && !!window.VideoDecoder;
 let generation = 0,
@@ -32,7 +53,9 @@ const label = computed(() =>
     : phase.value === "usb"
       ? "正在连接"
       : active.value
-        ? name(active.value)
+        ? sessions.value.length > 1
+          ? sessions.value.length + " 台投屏中"
+          : name(active.value)
         : "选择设备",
 );
 
@@ -56,51 +79,36 @@ async function refresh() {
     if (id === generation) refreshing.value = false;
   }
 }
-async function disconnect(reason?: unknown) {
-  if (!active.value || busy.value) return;
-  phase.value = "closing";
-  const old = active.value;
-  active.value = undefined;
-  if (recorder.recording) {
-    try {
-      recorder.stopRecording();
-    } catch (e) {
-      console.warn("录制未能保存", e);
+async function disconnect(session: Session, reason?: unknown) {
+  if (!sessions.value.includes(session)) return;
+  const phone = session.phone;
+  closing.add(phone.raw);
+  sessions.value = sessions.value.filter((s) => s !== session);
+  emit("sessions", sessions.value);
+  session.recorder.dispose();
+  if (reason && !busy.value && !disposed) {
+    target.value = phone;
+    report(reason, "stream");
+    if (session.state.hid && !session.state.running && issue.value) {
+      issue.value.help =
+        "检查 USB 连接。若手机不支持 HID，可在下方改选「标准触控」后重试。";
     }
   }
-  emit("update-connection-status", false);
   try {
-    await client.disconnect();
+    await session.client.disconnect();
   } finally {
-    phase.value = "idle";
-    if (reason) {
-      target.value = old;
-      report(reason, "stream");
-    } else {
-      target.value = undefined;
-      issue.value = undefined;
-    }
-    void refresh();
+    closing.delete(phone.raw);
+    if (!disposed) void refresh();
   }
 }
 
 async function connect(phone: Phone) {
-  if (busy.value || !supported || disposed) return;
-  if (active.value) {
-    if (same(active.value, phone)) {
-      open.value = false;
-      return;
-    }
-    if (
-      !window.confirm(
-        "切换到 " +
-          name(phone) +
-          " 将断开当前投屏，并清空临时截图和手势。继续吗？",
-      )
-    )
-      return;
-    await disconnect();
+  if (busy.value || !supported || disposed || closing.has(phone.raw)) return;
+  if (sessionFor(phone)) {
+    open.value = false;
+    return;
   }
+  const connection = new AdbClient();
   issue.value = undefined;
   target.value = phone;
   phase.value = "usb";
@@ -114,24 +122,26 @@ async function connect(phone: Phone) {
     45000,
   );
   try {
-    const adb = await client.connect(phone, controller.signal, () => {
+    const adb = await connection.connect(phone, controller.signal, () => {
       phase.value = "auth";
       stage = "auth";
     });
     if (disposed) {
-      await client.disconnect();
+      await connection.disconnect();
       return;
     }
-    active.value = phone;
+    const session = createSession(phone, connection, inputMode(phone));
+    sessions.value = [...sessions.value, session];
+    target.value = undefined;
+    emit("sessions", sessions.value);
     open.value = false;
-    emit("pair-device", phone);
-    emit("update-connection-status", true);
     const lost = () => {
-      if (client.device === adb && !disposed)
-        void disconnect(Error("ADB disconnected"));
+      if (connection.device === adb && !disposed)
+        void disconnect(session, Error("ADB disconnected"));
     };
     adb.disconnected.then(lost, lost);
   } catch (error) {
+    if (connection.device) await connection.disconnect();
     if ((error as Error)?.name !== "AbortError") report(error, stage);
   } finally {
     clearTimeout(timer);
@@ -169,16 +179,14 @@ function unplug(event: USBConnectionEvent) {
   if (event.device === target.value?.raw && pending) {
     pending.abort(new DOMException("Device disconnected", "NotFoundError"));
   }
-  if (event.device === active.value?.raw)
-    void disconnect(Error("USB disconnected"));
+  const session = sessions.value.find((s) => s.phone.raw === event.device);
+  if (session) void disconnect(session, Error("USB disconnected"));
   void refresh();
 }
 function openMenu() {
   open.value = true;
 }
-function streamFailure(reason: string) {
-  void disconnect(Error(reason));
-}
+
 async function copyCommand() {
   try {
     await navigator.clipboard.writeText("adb kill-server");
@@ -198,9 +206,9 @@ onUnmounted(() => {
   navigator.usb?.removeEventListener("connect", refresh);
   navigator.usb?.removeEventListener("disconnect", unplug);
   pending?.abort();
-  if (active.value) void client.disconnect();
+  for (const session of sessions.value) void disconnect(session);
 });
-defineExpose({ handleAddDevice, openMenu, streamFailure });
+defineExpose({ handleAddDevice, openMenu, disconnect });
 </script>
 <template>
   <v-menu
@@ -269,7 +277,7 @@ defineExpose({ handleAddDevice, openMenu, streamFailure });
           ><v-icon size="18">mdi-alert-circle-outline</v-icon>
           {{ issue.title }}</b
         >
-        <p v-if="target && !active && issue.kind !== 'list'" class="target">
+        <p v-if="target && issue.kind !== 'list'" class="target">
           {{ name(target) }} · {{ target.serial }}
         </p>
         <p>{{ issue.help }}</p>
@@ -299,7 +307,7 @@ defineExpose({ handleAddDevice, openMenu, streamFailure });
           重新读取
         </button>
         <button
-          v-else-if="retryDevice && !active"
+          v-else-if="retryDevice"
           class="primary"
           :disabled="busy"
           @click="connect(retryDevice)"
@@ -307,7 +315,7 @@ defineExpose({ handleAddDevice, openMenu, streamFailure });
           重试连接
         </button>
         <button
-          v-else-if="!active"
+          v-else
           class="primary"
           :disabled="busy"
           @click="handleAddDevice"
@@ -320,7 +328,7 @@ defineExpose({ handleAddDevice, openMenu, streamFailure });
           v-for="(phone, index) in phones"
           :key="phone.serial + ':' + index"
           class="phone"
-          :class="{ current: same(active, phone) }"
+          :class="{ current: sessionFor(phone) }"
         >
           <button class="phone-main" :disabled="busy" @click="connect(phone)">
             <span class="glyph"><v-icon size="21">mdi-cellphone</v-icon></span>
@@ -328,15 +336,27 @@ defineExpose({ handleAddDevice, openMenu, streamFailure });
               ><strong>{{ name(phone) }}</strong
               ><small>{{ phone.serial }}</small></span
             >
-            <span v-if="!same(active, phone)" class="status">{{
-              same(target, phone) && busy ? "连接中" : active ? "切换" : "连接"
+            <span v-if="!sessionFor(phone)" class="status">{{
+              same(target, phone) && busy ? "连接中" : active ? "加入" : "连接"
             }}</span>
           </button>
+          <select
+            v-if="!sessionFor(phone)"
+            :value="inputMode(phone)"
+            :disabled="busy"
+            :aria-label="name(phone) + ' 输入方式'"
+            title="只显示画面时可尝试 HID 触控"
+            @change="setMode(phone, $event)"
+          >
+            <option value="auto">自动识别</option>
+            <option value="hid">HID 触控</option>
+            <option value="sdk">标准触控</option>
+          </select>
           <button
-            v-if="same(active, phone)"
+            v-if="sessionFor(phone)"
             class="link"
             :disabled="busy"
-            @click="disconnect()"
+            @click="disconnect(sessionFor(phone))"
           >
             断开
           </button>
@@ -450,6 +470,16 @@ button:disabled {
   border-radius: 12px;
   padding: 10px;
   text-align: left;
+}
+select {
+  font: inherit;
+  appearance: auto;
+  background: #eff5f3;
+  color: #205e51;
+  border-radius: 8px;
+  padding: 6px 4px;
+  cursor: pointer;
+  margin-right: 5px;
 }
 .phone {
   border-radius: 12px;

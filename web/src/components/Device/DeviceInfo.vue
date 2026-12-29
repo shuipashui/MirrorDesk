@@ -3,7 +3,8 @@ import { ref, computed, onMounted } from 'vue';
 import DeviceBasicInfo from './DeviceBasicInfo.vue';
 import BatteryInfo from './BatteryInfo.vue';
 import StorageInfo from './StorageInfo.vue';
-import client from '../Scrcpy/adb-client';
+import { useSession } from '../../session';
+const { client } = useSession();
 import { Adb } from '@yume-chan/adb';
 
 const device = computed(() => client.device || undefined);

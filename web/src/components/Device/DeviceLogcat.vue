@@ -119,8 +119,9 @@
 
 <script setup lang="ts">
 // 脚本部分保持不变
-import { ref, shallowRef, computed, nextTick, watch } from 'vue';
-import client from '../Scrcpy/adb-client';
+import { ref, shallowRef, computed, nextTick, watch, onUnmounted } from 'vue';
+import { useSession } from '../../session';
+const { client } = useSession();
 import {
     Logcat,
     AndroidLogPriority,
@@ -270,6 +271,8 @@ const stopLogcat = async () => {
 
     await cleanupLogcat();
 };
+
+onUnmounted(stopLogcat);
 
 // 清理 Logcat 资源
 const cleanupLogcat = async () => {

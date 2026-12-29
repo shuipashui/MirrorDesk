@@ -1,11 +1,12 @@
 // Modified by MirrorDesk for local USB workbench
 // 导入外部依赖
-import { AdbDaemonWebUsbDevice } from '@yume-chan/adb-daemon-webusb';
+import type { Adb } from '@yume-chan/adb';
+import { fitFrame, framePoint } from './display';
+import touchUrl from '../../assets/scrcpy-server-touch-v3.3.3.jar?url';
 import { AdbScrcpyClient, AdbScrcpyOptions3_3_3 } from '@yume-chan/adb-scrcpy';
 // import { VERSION, BIN } from '@yume-chan/fetch-scrcpy-server';
 import { PcmPlayer } from '@yume-chan/pcm-player';
 import {
-    clamp,
     ScrcpyCodecOptions,
     h264ParseConfiguration,
     ScrcpyInstanceId,
@@ -26,21 +27,17 @@ import {
 } from "@yume-chan/scrcpy-decoder-webcodecs";
 
 // 导入本地依赖
-import { ScrcpyKeyboardInjector } from './input';
-import recorder from './recorder';
+import { ScrcpyKeyboardInjector, HidKeyboardInjector, type KeyboardInjector } from './input';
+import type { VideoRecorder } from './recorder';
 
 // @ts-ignore
 import SCRCPY_SERVER_BIN from '../../../public/scrcpy-server-v3.3.3?binary';
-
-// 类型定义
-type RotationListener = (rotation: number, prevRotation: number) => void;
 
 // 常量定义
 const DEFAULT_VIDEO_CODEC = 'h264';
 const DEFAULT_MAX_SIZE = 1920;
 const DEFAULT_DISPLAY_ID = 0;
 const DEFAULT_POWER_ON = true;
-const DEFAULT_BORDER_WIDTH = 6;
 const DEFAULT_FPS = 30;
 const DEFAULT_BITRATE = 8000000;
 
@@ -56,7 +53,7 @@ export class ScrcpyState {
     width = 0;
     height = 0;
     private _rotation = 0;
-    private rotationListeners: RotationListener[] = [];
+    onVideoReady?: () => void;
     // 解码器和视频相关
     decoder: WebCodecsVideoDecoder | undefined = undefined;
     videoCodec: 'h264' | 'h265' = DEFAULT_VIDEO_CODEC;
@@ -67,9 +64,9 @@ export class ScrcpyState {
     powerOn = DEFAULT_POWER_ON;
 
     // 设备和连接相关
-    device: AdbDaemonWebUsbDevice | undefined = undefined;
+    device: Adb | undefined = undefined;
     scrcpy: AdbScrcpyClient<AdbScrcpyOptions3_3_3<boolean>> | undefined = undefined;
-    keyboard: ScrcpyKeyboardInjector | undefined = undefined;
+    keyboard: KeyboardInjector | undefined = undefined;
     audioPlayer: PcmPlayer<unknown> | undefined = undefined;
 
     // 性能指标
@@ -77,54 +74,15 @@ export class ScrcpyState {
     bitRatesCount = 0;
     connecting = false;
 
-    constructor() {
-        // 添加默认的旋转监听器
-        this.addRotationListener((rotation: number, prevRotation: number) => {
-            console.log(`屏幕旋转从 ${prevRotation} 变为 ${rotation}`);
-        });
-    }
+    constructor(private readonly recorder: VideoRecorder, readonly hid = false) {}
 
-    // 旋转相关方法
     get rotation(): number {
         return this._rotation;
     }
 
     set rotation(value: number) {
-        if (this._rotation !== value) {
-            const prevRotation = this._rotation;
-            this._rotation = value;
-            // 通知所有监听器
-            this.rotationListeners.forEach((listener) => {
-                try {
-                    listener(value, prevRotation);
-                } catch (error) {
-                    console.error('旋转监听器出错:', error);
-                }
-            });
-            // 触发视频容器重新调整大小
-            this.updateVideoContainer();
-        }
-    }
-
-    get rotatedWidth(): number {
-        return this.rotation & 1 ? this.height : this.width;
-    }
-
-    get rotatedHeight(): number {
-        return this.rotation & 1 ? this.width : this.height;
-    }
-
-    // 添加旋转监听器
-    addRotationListener(listener: RotationListener): void {
-        this.rotationListeners.push(listener);
-    }
-
-    // 移除旋转监听器
-    removeRotationListener(listener: RotationListener): void {
-        const index = this.rotationListeners.indexOf(listener);
-        if (index !== -1) {
-            this.rotationListeners.splice(index, 1);
-        }
+        this._rotation = value;
+        this.updateVideoContainer();
     }
 
     // 更新视频容器
@@ -146,95 +104,30 @@ export class ScrcpyState {
             return;
         }
 
-        const containerAspectRatio = containerWidth / containerHeight;
-        const videoAspectRatio = this.width / this.height;
-
-        let width: number;
-        let height: number;
-
-        // 计算实际视频尺寸，考虑边框宽度
-        if (containerAspectRatio > videoAspectRatio) {
-            // 以高度为基准
-            height = containerHeight - DEFAULT_BORDER_WIDTH;
-            width = height * videoAspectRatio;
-        } else {
-            // 以宽度为基准
-            width = containerWidth - DEFAULT_BORDER_WIDTH;
-            height = width / videoAspectRatio;
+        if (this.region && (this.region[4] !== this.width || this.region[5] !== this.height)) {
+            this.region = undefined;
         }
-
-        // 设置视频尺寸
-        this.canvas.style.width = `${width}px`;
-        this.canvas.style.height = `${height}px`;
-
-        // 设置变换原点和位置
-        this.canvas.style.transformOrigin = 'center';
-        this.canvas.style.position = 'absolute';
-        this.canvas.style.left = '50%';
-        this.canvas.style.top = '50%';
-        this.canvas.style.backgroundColor = 'transparent';
-
-        // 根据旋转角度设置变换
-        let transform = 'translate(-50%, -50%)';
-        switch (this.rotation) {
-            case 1: // 90度
-                transform += ' rotate(90deg)';
-                // 交换宽高
-                [this.canvas.style.width, this.canvas.style.height] = [`${height}px`, `${width}px`];
-                break;
-            case 2: // 180度
-                transform += ' rotate(180deg)';
-                break;
-            case 3: // 270度
-                transform += ' rotate(270deg)';
-                // 交换宽高
-                [this.canvas.style.width, this.canvas.style.height] = [`${height}px`, `${width}px`];
-                break;
-        }
-        this.canvas.style.transform = transform;
-
-        // 设置其他样式
-        this.canvas.style.maxWidth = '100%';
-        this.canvas.style.maxHeight = '100%';
-        this.canvas.style.objectFit = 'contain';
-        this.canvas.style.pointerEvents = 'auto';
-        const css = this.canvas.style;
-        css.clipPath = '';
-        if (this.region) {
-            const [x,y,w,h,originalWidth,originalHeight] = this.region;
-            if (this.rotation || this.width !== originalWidth || this.height !== originalHeight) {
-                this.region = undefined;
-                return;
-            }
-            const scale = Math.min(containerWidth/w, containerHeight/h);
-            css.maxWidth = css.maxHeight = 'none';
-            css.width = this.width*scale+'px';
-            css.height = this.height*scale+'px';
-            css.transform = 'translate('+(-(x+w/2)*scale)+'px,'+(-(y+h/2)*scale)+'px)';
-            css.clipPath = 'inset('+[y,this.width-x-w,this.height-y-h,x].map(v=>v*scale+'px').join(' ')+')';
-        }
+        Object.assign(this.canvas.style, fitFrame(this.width, this.height, containerWidth,
+            containerHeight, this.rotation, this.region));
     }
 
-    // 服务器相关方法
     async pushServer(): Promise<void> {
-        if (!this.device) {
-            console.error('设备不可用');
-            return;
+        const device = this.device;
+        if (!device) return;
+        let binary = SCRCPY_SERVER_BIN;
+        if (this.hid) {
+            const response = await fetch(touchUrl);
+            if (!response.ok) throw Error('HID 触控组件加载失败，请刷新页面重试');
+            binary = await response.arrayBuffer();
+            if (this.device !== device) return;
         }
-
-        try {
-            console.log('开始推送服务器...', new Uint8Array(SCRCPY_SERVER_BIN).length);
-            const stream = new ReadableStream<Consumable<Uint8Array>>({
-                start(controller) {
-                    controller.enqueue(new Consumable(new Uint8Array(SCRCPY_SERVER_BIN)));
-                    controller.close();
-                },
-            });
-
-            await AdbScrcpyClient.pushServer(this.device as any, stream);
-        } catch (error) {
-            throw error;
-        }
+        const stream = new ReadableStream<Consumable<Uint8Array>>({
+            start(controller) {
+                controller.enqueue(new Consumable(new Uint8Array(binary)));
+                controller.close();
+            },
+        });
+        await AdbScrcpyClient.pushServer(device, stream);
     }
 
     // 数据包类型检查
@@ -249,8 +142,8 @@ export class ScrcpyState {
     }
 
     // 启动方法
-    async start(device: AdbDaemonWebUsbDevice) {
-        if (!device || this.rendererContainer === undefined) {
+    async start(device: Adb) {
+        if (!device || !this.rendererContainer) {
             throw new Error('无效的参数');
         }
         this.device = device;
@@ -283,7 +176,7 @@ export class ScrcpyState {
             });
 
             const session = await AdbScrcpyClient.start(
-                this.device as any,
+                this.device,
                 DefaultServerPath,
                 options
             );
@@ -312,10 +205,10 @@ export class ScrcpyState {
                 // 初始化视频大小
                 this.width = videoMetadata.width ?? 0;
                 this.height = videoMetadata.height ?? 0;
-                this.rotation = 0; // 初始化为0，后续通过元数据更新
+                this.updateVideoContainer();
 
                 // 设置录制器的视频元数据
-                recorder.setVideoMetadata(videoMetadata);
+                this.recorder.setVideoMetadata(videoMetadata);
 
                 if (this.decoder && videoPacketStream) {
                     videoPacketStream
@@ -324,7 +217,7 @@ export class ScrcpyState {
                                 // 将数据包传递给录制器
                                 if (this.device !== device) return;
                                 this.receivedBytes += packet.data.byteLength;
-                                recorder.addVideoPacket(packet);
+                                this.recorder.addVideoPacket(packet);
                                 try {
                                     if (this.isConfigurationPacket(packet)) {
                                         try {
@@ -333,30 +226,13 @@ export class ScrcpyState {
                                             if (croppedWidth > 0 && croppedHeight > 0) {
                                                 this.width = croppedWidth;
                                                 this.height = croppedHeight;
-                                                // 更新视频容器大小
+                                                if (this.running) this.onVideoReady?.();
                                                 this.updateVideoContainer();
                                             }
                                         } catch (error) {
                                             console.error('解析配置出错:', error);
                                         }
                                     } else if (this.isDataPacket(packet)) {
-                                        // 更新屏幕旋转状态
-                                        const metadata = packet.data;
-                                        if (
-                                            metadata &&
-                                            typeof metadata === 'object' &&
-                                            'rotation' in metadata
-                                        ) {
-                                            const rotation = (metadata as { rotation: number })
-                                                .rotation;
-                                            if (
-                                                typeof rotation === 'number' &&
-                                                rotation >= 0 &&
-                                                rotation <= 3
-                                            ) {
-                                                this.rotation = rotation;
-                                            }
-                                        }
                                         if (packet.data instanceof Uint8Array) {
                                             this.bitRatesCount += packet.data.byteLength;
                                         }
@@ -373,10 +249,18 @@ export class ScrcpyState {
                 }
             }
 
-            this.keyboard = new ScrcpyKeyboardInjector(this.scrcpy);
+            if (this.hid) {
+                const keyboard = new HidKeyboardInjector(session);
+                await keyboard.open();
+                if (this.device !== device) return;
+                this.keyboard = keyboard;
+            } else {
+                this.keyboard = new ScrcpyKeyboardInjector(session);
+            }
             this.connecting = false;
 
             this.running = true;
+            if (this.width && this.height) this.onVideoReady?.();
             return this.scrcpy;
         } catch (e) {
             if (this.device !== device) return;
@@ -417,8 +301,7 @@ export class ScrcpyState {
         this.width=this.height=this._rotation=0;
         this.region=undefined;
         this.running = false;
-        // 清空旋转监听器
-        this.rotationListeners = [];
+        this.onVideoReady = undefined;
     }
 
     // 创建视频帧渲染器
@@ -472,31 +355,7 @@ export class ScrcpyState {
 
     clientPositionToDevicePosition(clientX: number, clientY: number): { x: number; y: number } {
         const viewRect = this.canvas!.getBoundingClientRect();
-        let pointerViewX = clamp((clientX - viewRect.x) / viewRect.width, 0, 1);
-        let pointerViewY = clamp((clientY - viewRect.y) / viewRect.height, 0, 1);
-
-        if (this.rotation & 1) {
-            [pointerViewX, pointerViewY] = [pointerViewY, pointerViewX];
-        }
-        switch (this.rotation) {
-            case 1:
-                pointerViewY = 1 - pointerViewY;
-                break;
-            case 2:
-                pointerViewX = 1 - pointerViewX;
-                pointerViewY = 1 - pointerViewY;
-                break;
-            case 3:
-                pointerViewX = 1 - pointerViewX;
-                break;
-        }
-
-        return {
-            x: pointerViewX * this.width,
-            y: pointerViewY * this.height,
-        };
+        return framePoint((clientX - viewRect.x) / viewRect.width,
+            (clientY - viewRect.y) / viewRect.height, this.width, this.height, this.rotation);
     }
 }
-
-const state = new ScrcpyState();
-export default state;

@@ -1,27 +1,19 @@
 <!-- Modified by MirrorDesk for local USB workbench -->
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, provide, nextTick } from 'vue';
+import { ref, onMounted, onUnmounted } from 'vue';
 import {
     AndroidMotionEventAction,
     AndroidMotionEventButton,
     ScrcpyPointerId,
     type ScrcpySetClipboardControlMessage,
 } from '@yume-chan/scrcpy';
-import client from '../Scrcpy/adb-client';
-import state from '../Scrcpy/scrcpy-state';
+import { useSession } from '../../session';
+const { client, state, studio } = useSession();
 
-import { recordTouch } from '../../studio'
+const { recordTouch } = studio;
 const emit = defineEmits(['failure']);
 const videoContainer = ref<HTMLDivElement | null>(null);
-const videoWrapper = ref<HTMLDivElement | null>(null);
-const isVideoContainerFocused = ref(false);
-const isCanvasReady = ref(false);
-const isFullyRendered = ref(false);
-/** 视频流已就绪（有尺寸且 running），用于占位/铺满切换与淡入 */
 const pictureReady = ref(false);
-const videoFadedIn = ref(false);
-const placeholderAspect = ref('9 / 16');
-let layoutFadeRaf = 0;
 
 const MOUSE_EVENT_BUTTON_TO_ANDROID_BUTTON = [
     AndroidMotionEventButton.Primary,
@@ -33,22 +25,8 @@ const MOUSE_EVENT_BUTTON_TO_ANDROID_BUTTON = [
 
 const activePointers = new Set<number>();
 
-/** 键盘/滚轮等需要焦点，避免误触 */
-const isReady = () => (
-    !!state.scrcpy &&
-    !!state.canvas &&
-    isVideoContainerFocused.value &&
-    isCanvasReady.value &&
-    isFullyRendered.value
-);
-
-/** 触摸轨迹：不要求焦点，避免移出画布后因 blur/失焦导致收不到 up 而卡在按下状态 */
-const touchPipelineReady = () => (
-    !!state.scrcpy &&
-    !!state.canvas &&
-    isCanvasReady.value &&
-    isFullyRendered.value
-);
+const touchPipelineReady = () => pictureReady.value && !!state.scrcpy?.controller && !!state.canvas;
+const isReady = () => touchPipelineReady() && document.activeElement === videoContainer.value;
 
 const isPointInCanvas = (clientX: number, clientY: number): boolean => {
     if (!state.canvas) return false;
@@ -67,8 +45,7 @@ const isPointInCanvas = (clientX: number, clientY: number): boolean => {
 };
 
 const handleWheel = (e: WheelEvent) => {
-    if (!isReady() || !isPointInCanvas(e.clientX, e.clientY)) return;
-    videoContainer.value?.focus();
+    if (!touchPipelineReady() || !isPointInCanvas(e.clientX, e.clientY)) return;
     e.preventDefault();
     e.stopPropagation();
 
@@ -87,6 +64,8 @@ const handleWheel = (e: WheelEvent) => {
 const injectTouch = (action: AndroidMotionEventAction, e: PointerEvent) => {
     if (!touchPipelineReady()) return;
 
+    if (state.hid && (action === AndroidMotionEventAction.HoverMove ||
+        action === AndroidMotionEventAction.HoverExit)) return;
     const { pointerType } = e;
     const pointerId: bigint =
         pointerType === 'mouse' ? ScrcpyPointerId.Finger : BigInt(e.pointerId);
@@ -111,8 +90,7 @@ const injectTouch = (action: AndroidMotionEventAction, e: PointerEvent) => {
 const handlePointerDown = (e: PointerEvent) => {
     if (!touchPipelineReady() || !isPointInCanvas(e.clientX, e.clientY)) return;
 
-    isVideoContainerFocused.value = true;
-    state.fullScreenContainer?.focus();
+    videoContainer.value?.focus({preventScroll: true});
     e.preventDefault();
     e.stopPropagation();
 
@@ -143,7 +121,7 @@ const handlePointerUp = (e: PointerEvent) => {
     if (!touchPipelineReady()) return;
 
     const wasDragging = activePointers.has(e.pointerId);
-    if (!wasDragging && !isPointInCanvas(e.clientX, e.clientY)) return;
+    if (!wasDragging) return;
 
     e.preventDefault();
     e.stopPropagation();
@@ -211,7 +189,7 @@ const handlePaste = async () => {
 };
 
 const handleKeyEvent = (e: KeyboardEvent) => {
-    if (!isReady() || !state.keyboard) return;
+    if (!isReady() || !state.keyboard || e.key === "Tab") return;
     e.preventDefault();
     e.stopPropagation();
 
@@ -224,76 +202,20 @@ const handleKeyEvent = (e: KeyboardEvent) => {
         }
     }
 
-    state.keyboard[type === 'keydown' ? 'down' : 'up'](code);
-};
-
-const handleFocus = () => {
-    isVideoContainerFocused.value = true;
+    void state.keyboard[type === 'keydown' ? 'down' : 'up'](code).catch(console.warn);
 };
 
 const handleBlur = () => {
-    void state.keyboard?.reset();
-    if (activePointers.size > 0) return;
-    isVideoContainerFocused.value = false;
+    void state.keyboard?.reset().catch(() => {});
 };
 
-const checkRendering = () => {
-    if (state.running) {
-        isFullyRendered.value = true;
-    }
-    if (state.running && pictureReady.value && renderingCheckInterval !== undefined) {
-        clearInterval(renderingCheckInterval);
-        renderingCheckInterval = undefined;
-    }
-};
-
-const syncPictureLayout = () => {
-    if (state.width > 0 && state.height > 0) {
-        placeholderAspect.value = `${state.width} / ${state.height}`;
-    }
-    const ready = !!(state.running && state.width > 0 && state.height > 0);
-    if (ready) {
-        if (!pictureReady.value) {
-            pictureReady.value = true;
-            nextTick(() => {
-                state.updateVideoContainer();
-                cancelAnimationFrame(layoutFadeRaf);
-                layoutFadeRaf = requestAnimationFrame(() => {
-                    state.updateVideoContainer();
-                    layoutFadeRaf = requestAnimationFrame(() => {
-                        videoFadedIn.value = true;
-                    });
-                });
-            });
-        }
-    } else {
-        pictureReady.value = false;
-        videoFadedIn.value = false;
-        placeholderAspect.value = '9 / 16';
-    }
-};
-
-let renderingCheckInterval: number | undefined;
-
-const handleMouseEnter = () => {
-    if (videoContainer.value) {
-        videoContainer.value.focus();
-        isVideoContainerFocused.value = true;
-    }
-};
-
-const handleMouseLeave = () => {
-    if (activePointers.size > 0) return;
-    isVideoContainerFocused.value = false;
-};
+const resize = new ResizeObserver(() => state.updateVideoContainer());
 
 onMounted(() => {
     if (videoContainer.value) {
         videoContainer.value.addEventListener('wheel', handleWheel, { passive: false });
-        videoContainer.value.addEventListener('focus', handleFocus);
         videoContainer.value.addEventListener('blur', handleBlur);
-        videoContainer.value.addEventListener('mouseenter', handleMouseEnter);
-        videoContainer.value.addEventListener('mouseleave', handleMouseLeave);
+        resize.observe(videoContainer.value);
     }
     if (client.device && videoContainer.value) {
         const device = client.device;
@@ -302,60 +224,36 @@ onMounted(() => {
         };
         void (async () => {
             state.setRendererContainer(videoContainer.value!);
-            const scrcpy = await state.start(device as any);
+            state.onVideoReady = () => { pictureReady.value = true; };
+            const scrcpy = await state.start(device);
             if (!videoContainer.value || client.device !== device) return;
             if (!scrcpy) {
                 fail('scrcpy 未能启动');
                 return;
             }
             scrcpy.exited.then(() => fail('scrcpy 进程已退出'), fail);
-            isCanvasReady.value = true;
-            renderingCheckInterval = window.setInterval(() => {
-                syncPictureLayout();
-                checkRendering();
-            }, 100);
         })().catch(fail);
     }
 
-    window.addEventListener('keydown', handleKeyEvent);
-    window.addEventListener('keyup', handleKeyEvent);
 });
 
 onUnmounted(() => {
+    resize.disconnect();
     state.dispose();
-    if (videoContainer.value) {
-        videoContainer.value.removeEventListener('wheel', handleWheel);
-        videoContainer.value.removeEventListener('focus', handleFocus);
-        videoContainer.value.removeEventListener('blur', handleBlur);
-        videoContainer.value.removeEventListener('mouseenter', handleMouseEnter);
-        videoContainer.value.removeEventListener('mouseleave', handleMouseLeave);
-    }
-    window.removeEventListener('keydown', handleKeyEvent);
-    window.removeEventListener('keyup', handleKeyEvent);
-    if (renderingCheckInterval !== undefined) {
-        clearInterval(renderingCheckInterval);
-    }
-    cancelAnimationFrame(layoutFadeRaf);
     activePointers.clear();
-});
-
-provide('setVideoContainerFocus', (focused: boolean) => {
-    isVideoContainerFocused.value = focused;
 });
 </script>
 
 <template>
-    <div ref="videoWrapper" class="video-wrapper">
-
+    <div class="video-wrapper">
+        <span class="loading" v-if="!pictureReady" role="status">正在启动投屏…</span>
         <div
             ref="videoContainer"
             class="video-container"
-            :class="{
-                'video-container--placeholder': !pictureReady,
-                'video-container--fade-in': videoFadedIn,
-            }"
-            :style="!pictureReady ? { aspectRatio: placeholderAspect } : undefined"
+            :class="{ 'video-container--fade-in': pictureReady }"
             tabindex="0"
+            @keydown="handleKeyEvent"
+            @keyup="handleKeyEvent"
             @pointerdown="handlePointerDown"
             @pointermove="handlePointerMove"
             @pointerup="handlePointerUp"
@@ -392,12 +290,10 @@ provide('setVideoContainerFocus', (focused: boolean) => {
     transition: background-color 0.35s ease;
 }
 
-.video-container--placeholder {
-    width: auto;
-    height: 100%;
-    max-height: 100%;
-    max-width: 100%;
-    flex-shrink: 0;
+.loading {
+    position: absolute;
+    font-size: 13px;
+    color: #46655f;
 }
 
 .video-container--fade-in {
@@ -410,13 +306,11 @@ provide('setVideoContainerFocus', (focused: boolean) => {
     top: 50%;
     left: 50%;
     transform: translate(-50%, -50%);
-    width: auto !important;
-    height: auto !important;
-    max-width: calc(100% - 6px);
-    max-height: calc(100% - 6px);
+    max-width: none;
+    max-height: none;
     background-color: transparent;
-    border: 3px solid #303133;
-    border-radius: 16px;
+    box-shadow: 0 0 0 2px #303133;
+    border-radius: 9px;
     box-sizing: border-box;
     padding: 0;
     margin: 0;
