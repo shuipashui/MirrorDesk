@@ -155,7 +155,7 @@ class CaptureTests(unittest.TestCase):
             finally:
                 w.keyboard_window.destroy()
 
-    def test_prompt_does_not_wait_for_capture_or_write_on_failure(self):
+    def test_screenshot_opens_editor_without_save_prompt(self):
         w = self.ui
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "existing.png"
@@ -168,11 +168,11 @@ class CaptureTests(unittest.TestCase):
                         patch.object(app.subprocess, "run", return_value=Mock(
                             returncode=0 if success else 1, stdout=png)) as run, \
                         patch.object(shot_editor, "put_clipboard", return_value=True) as copy, \
-                        patch.object(app.messagebox, "showerror") as error, \
+                        patch.object(w, "edit_last_screenshot") as edit, patch.object(app.messagebox, "showerror") as error, \
                         patch.object(app.filedialog, "asksaveasfilename", return_value=str(path)) as ask:
                     w.capture_screenshot()
                     w.update()
-                    ask.assert_called_once()
+                    ask.assert_not_called()
                     run.assert_not_called()
                     self.assertEqual(path.read_bytes(), b"original")
                     self.assertTrue(w.screenshot_jobs)
@@ -181,10 +181,9 @@ class CaptureTests(unittest.TestCase):
                     w.update()
                     if success:
                         copy.assert_called_once()
-                        workers.pop(0)()
-                        w.update()
-                        self.assertEqual(path.read_bytes(), png)
-                        path.write_bytes(b"original")
+                        edit.assert_called_once()
+                        ask.assert_not_called()
+                        self.assertEqual(path.read_bytes(), b"original")
                         error.assert_not_called()
                     else:
                         error.assert_called_once()

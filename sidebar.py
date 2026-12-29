@@ -47,11 +47,10 @@ class Sidebar:
             ("record", "开始录制", app.toggle_recording),
             ("power", "电源键", app.power_key),
             ("panel", "手机息屏", lambda: app.set_device_screen(app.screen_off.get())),
-            ("full", "进入全屏", self.fullscreen),
+            ("crop", "局部投屏", app.open_crop),
+            ("mini", "迷你窗", app.toggle_mini),
+            ("full", "恢复完整界面", lambda: app.restore_full_view(self.target)),
         ]
-
-    def fullscreen(self):
-        self.app.toggle_video_fullscreen()
 
     def toggle(self):
         if self.app.sidebar_enabled.get():
@@ -81,12 +80,12 @@ class Sidebar:
         self.buttons.clear()
         self.target = None
 
-    def invoke(self, i, edit=False):
+    def invoke(self, i, secondary=False):
         device = self.app.selected_device_silent()
         if (device and device.state == "device" and self.target is not None
                 and self.app.processes.get(device.serial) is self.target and self.target.poll() is None):
-            if edit:
-                self.app.capture_screenshot(edit=True)
+            if secondary and self.actions[i][0] == "mini":
+                self.app.mini_settings()
             else:
                 self.actions[i][2]()
 
@@ -111,7 +110,7 @@ class Sidebar:
         if self.actions[i][0] == "power" and time.monotonic() - press[2] >= .65:
             self.app.power_key(long=True, expected=self.target)
         else:
-            self.invoke(i, edit=event.num == 3)
+            self.invoke(i, secondary=event.num == 3)
 
     def create(self):
         win = self.window = tk.Toplevel(self.app, bg=BASE)
@@ -121,7 +120,7 @@ class Sidebar:
         mirror_window.prepare_sidebar(win)
         self.last = None
         self.label_font = font.Font(root=win, family="Microsoft YaHei UI", size=10)
-        labels = [label for _, label, _ in self.actions] + ["截图/编辑", "停止录制", "手机亮屏", "退出全屏"]
+        labels = [label for _, label, _ in self.actions[:-1]] + ["截图编辑", "停止录制", "手机亮屏"]
         # Tk also inserts padx between the image and text in compound labels.
         self.extra_width = max(self.label_font.measure(label) for label in labels) + self.app.px(7)
         for i, (symbol, _, _) in enumerate(self.actions):
@@ -133,7 +132,7 @@ class Sidebar:
                 btn.idle_icons = btn.icons
                 btn.stop_icons = [icon(self.app, "stop", self.app.px(ICON_SIZE), ink, color) for color in (BASE, HOVER)]
             btn.dim = icon(self.app, symbol, self.app.px(ICON_SIZE), "#ffacb4" if symbol == "record" else "#ffffff", IDLE)
-            if symbol == "camera":
+            if symbol in ("camera", "mini"):
                 btn.bind("<ButtonPress-3>", lambda e, n=i: self.press(n, e))
                 btn.bind("<ButtonRelease-3>", lambda e, n=i: self.release(n, e))
             btn.configure(image=btn.icons[0])
@@ -166,7 +165,7 @@ class Sidebar:
             self.close()
             return
         keyboard = getattr(app, "keyboard_window", None) if getattr(app, "keyboard_serial", None) == d.serial else None
-        bounds = mirror_window.sidebar_bounds(process, keyboard, self.window)
+        bounds = mirror_window.sidebar_bounds(process, keyboard, self.window, app)
         # A Tk focus transition during a click must not withdraw the button
         # before it receives the matching release.
         if not bounds and self.window and process is self.target and self.pressed:
@@ -189,8 +188,10 @@ class Sidebar:
 
     def position(self, rect, work):
         win, p = self.window, self.app.px
-        row = min(p(39), (work[3]-work[1])//len(self.actions))
-        height, width = row * len(self.actions), p(BAR_WIDTH)
+        cropped = bool(self.target and vars(self.target).get("active_crop"))
+        count = len(self.actions) if cropped else len(self.actions)-1
+        row = min(p(39), (work[3]-work[1])//count)
+        height, width = row * count, p(BAR_WIDTH)
         x, y = placement(rect, work, width, height, 1)
         mx, my = win.winfo_pointerxy()
         inside = (win.winfo_ismapped() and win.winfo_rootx() <= mx < win.winfo_rootx()+win.winfo_width()
@@ -198,13 +199,14 @@ class Sidebar:
         if inside:
             self.hover_until = time.monotonic() + .18
         inside = inside or self.pressed is not None or time.monotonic() < self.hover_until
-        extra = self.extra_width if inside else 0
+        expanded = self.label_font.measure("恢复完整界面") + p(7) if cropped else self.extra_width
+        extra = expanded if inside else 0
         flip = x + width + extra > work[2] or (x < rect[0] and x-extra >= work[0])
         if flip:
             x -= extra
         x = max(work[0], min(x, work[2]-width-extra))
         recording = self.app.running(self.app.recordings, self.app.option_serial)
-        state = x, y, row, inside, flip, self.app.screen_off.get(), self.app.fullscreen.get(), recording
+        state = x, y, row, inside, flip, self.app.screen_off.get(), recording, cropped
         if self.last == state and win.winfo_ismapped():
             return
         self.last = state
@@ -212,17 +214,18 @@ class Sidebar:
         win.configure(bg=BASE if inside else IDLE)
         win.geometry(f"{width+extra}x{height}+{x}+{y}")
         for i, (symbol, caption, _) in enumerate(self.actions):
+            if i >= count:
+                self.buttons[i].place_forget()
+                continue
             if symbol == "panel" and self.app.screen_off.get():
                 caption = "手机亮屏"
-            if symbol == "full" and self.app.fullscreen.get():
-                caption = "退出全屏"
             btn = self.buttons[i]
             if symbol == "record":
                 caption = "停止录制" if recording else "开始录制"
                 btn.icons = btn.stop_icons if recording else btn.idle_icons
                 btn.configure(image=btn.icons[int(btn.cget("bg") == HOVER)])
             if symbol == "camera":
-                caption = "截图/编辑"
+                caption = "截图编辑"
             hover = inside and i*row <= my-y < (i+1)*row and x <= mx < x+width+extra
             dim = icon(self.app, "stop", p(ICON_SIZE), "#ffacb4", IDLE) if symbol == "record" and recording else btn.dim
             btn.configure(image=btn.icons[int(hover)] if inside else dim,

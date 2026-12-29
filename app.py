@@ -10,13 +10,13 @@ import shutil
 import socket
 import ipaddress
 import posixpath
-from desktop import Desktop, Switch, FONT, BLUE, SLATE, AUDIO_MODES
+from desktop import Desktop, Switch, FONT, BLUE, AUDIO_MODES
 import mirror_window
 import app_projection
 import wireless_qr
 import shot_editor
 from device_watch import DeviceWatch, read_status, local_devices, wait_panel_gesture
-from projection_keys import ProjectionKeys
+from projection_keys import ProjectionKeys, SHORTCUTS, shortcut_code, shortcut_sequence
 import subprocess
 import threading
 import time
@@ -234,6 +234,7 @@ class MirrorDesk(Desktop, tk.Tk):
         self.media_grace = 0
         self.device_watch = DeviceWatch(self.events)
         self.processes = {}
+        self.crops = {}
         self.app_windows = {}
         self.audio_processes = {}
         self.audio_pending = {}
@@ -366,17 +367,21 @@ class MirrorDesk(Desktop, tk.Tk):
                 button.state(["disabled"])
         return button
 
-    def center_window(self, window, width=None, height=None):
-        """Place a child window within the visible area of the main window."""
+    def dialog_limits(self, window, anchor=None):
         window.update_idletasks()
-        width = min(self.px(width) if width else window.winfo_reqwidth(), window.winfo_screenwidth()-self.px(30))
-        height = min(self.px(height) if height else window.winfo_reqheight(), window.winfo_screenheight()-self.px(80))
-        left = self.winfo_rootx() + max(0, (self.winfo_width() - width) // 2)
-        top = self.winfo_rooty() + max(0, (self.winfo_height() - height) // 2)
-        screen_width = window.winfo_screenwidth()
-        screen_height = window.winfo_screenheight()
-        left = max(0, min(left, screen_width - width))
-        top = max(0, min(top, screen_height - height))
+        x, y, right, bottom, fw, fh = mirror_window.dialog_area(self, window, anchor)
+        gap = self.px(10)
+        return x+gap, y+gap, max(1, right-x-fw-gap*2), max(1, bottom-y-fh-gap*2)
+
+    def center_window(self, window, width=None, height=None):
+        """Keep the whole decorated window inside the owner's monitor work area."""
+        x, y, maxw, maxh = self.dialog_limits(window)
+        width = min(self.px(width) if width else window.winfo_reqwidth(), maxw)
+        height = min(self.px(height) if height else window.winfo_reqheight(), maxh)
+        left = self.winfo_rootx() + (self.winfo_width()-width)//2
+        top = self.winfo_rooty() + (self.winfo_height()-height)//2
+        left = max(x, min(left, x+maxw-width))
+        top = max(y, min(top, y+maxh-height))
         window.geometry(f"{width}x{height}+{left}+{top}")
 
     def open_utilities_panel(self):
@@ -399,8 +404,8 @@ class MirrorDesk(Desktop, tk.Tk):
                 button = self.make_button(row, caption, command, action_key=key[0] if key else None,
                                           style="Tool.TButton")
                 self.utility_buttons.append((button, key[0] if key else None))
-                if caption == "保存截图":
-                    button.bind("<Button-3>", lambda _: self.capture_screenshot(edit=True))
+                if caption == "截图编辑":
+                    button.bind("<Button-3>", lambda _: self.capture_screenshot())
                 button.configure(width=12, cursor="hand2", padding=(p(7), p(5)))
                 button.grid(row=i//4, column=i%4, sticky="ew", padx=(0 if i%4 == 0 else p(7), 0),
                             pady=(p(6) if i >= 4 else 0, 0))
@@ -417,7 +422,7 @@ class MirrorDesk(Desktop, tk.Tk):
             ("发送文件", self.send_files, "file_transfer"), ("手机文件", self.open_file_browser, "file_browser"),
             ("安装 APK", self.install_apk, "apk_install"), ("卸载应用", self.open_uninstall_dialog, "apk_uninstall")])
         section("截图与设备", [
-            ("保存截图", self.capture_screenshot, "screenshot"), ("批量截图", self.batch_screenshot, "screenshot"),
+            ("截图编辑", self.capture_screenshot, "screenshot"), ("批量截图", self.batch_screenshot, "screenshot"),
             ("设备信息", self.load_device_info, "device_info"), ("ADB Shell", self.open_shell)])
         ttk.Separator(body).pack(fill="x", pady=p(4))
         row = ttk.Frame(body)
@@ -1218,6 +1223,8 @@ class MirrorDesk(Desktop, tk.Tk):
     def build_command(self, device, recording=None):
         command = [self.scrcpy, "--serial", device.serial]
         if not recording:
+            if device.serial in self.crops:
+                command += ["--crop", self.crops[device.serial]]
             mode = self.keyboard_mode.get()
             keyboard = "uhid" if mode == "phone" else "sdk"
             mouse = "uhid" if self.control_mode.get().startswith("HID") else "sdk"
@@ -1694,6 +1701,9 @@ class MirrorDesk(Desktop, tk.Tk):
             self.remember_video(device.serial, self.processes[device.serial], retry=32)
         self.projection_keys.sync()
         video = self.processes[device.serial]
+        video.active_crop = self.crops.get(device.serial)
+        if video.active_crop and os.name == "nt" and isinstance(video.pid, int):
+            self.watch_crop_edge(video)
         if isinstance(video.pid, int):
             self.watch_power(device.serial, video)
         self.status.configure(text=f"正在投屏 · {device.model or device.serial}")
@@ -1721,6 +1731,59 @@ class MirrorDesk(Desktop, tk.Tk):
                 self.log(f"{name}: {output or ('命令失败，返回码=' + str(code))}")
             self.after(0, lambda: self.set_action_busy("diagnostic", False, "控制诊断完成，请查看运行日志"))
         threading.Thread(target=work, daemon=True).start()
+
+    def watch_crop_edge(self, process):
+        # Sample only this session's visible client. Do not install a mouse hook.
+        user = mirror_window.user
+        last = None
+        held = False
+        def check():
+            nonlocal last, held
+            if self.closing or process.poll() is not None or process in self.stopping:
+                return
+            hwnd = mirror_window.find_window(process)
+            if not hwnd or not mirror_window.foreground(hwnd):
+                held, last = False, None
+                self.after(180, check)
+                return
+            down = bool(user.GetAsyncKeyState(1) & 0x8000)
+            if down and not held:
+                pt, rect = mirror_window.wt.POINT(), mirror_window.wt.RECT()
+                now = time.monotonic()
+                prev, last = last, None
+                if (user.GetCursorPos(mirror_window.ct.byref(pt)) and user.WindowFromPoint(pt) == hwnd
+                        and user.ScreenToClient(hwnd, mirror_window.ct.byref(pt))
+                        and user.GetClientRect(hwnd, mirror_window.ct.byref(rect))):
+                    x, y = pt.x, pt.y
+                    if 0 <= min(x, y, rect.right-x, rect.bottom-y) <= self.px(12):
+                        if (prev and now-prev[0] <= user.GetDoubleClickTime()/1000
+                                and max(abs(x-prev[1]), abs(y-prev[2])) <= self.px(6)):
+                            self.restore_full_view(process)
+                            return
+                        last = now, x, y
+            held = down
+            self.after(16, check)
+        check()
+
+    def restore_full_view(self, process):
+        if vars(process).get("active_crop"):
+            self.change_region(process, None)
+
+    def change_region(self, process, region):
+        serial = next((key for key, value in self.processes.items() if value is process), None)
+        if not serial or process in self.stopping or process.poll() is not None:
+            return
+        page = self.projection_keys.page
+        process.restore_view = ("mini" if hasattr(page, "options") else "web") if page and page.video.process is process else "normal"
+        if process.restore_view != "normal":
+            self.projection_keys.leave(restore=False)
+        if region:
+            self.crops[serial] = region
+        else:
+            self.crops.pop(serial, None)
+        self.stopping.add(process)
+        self.status.configure(text="正在切换局部投屏…" if region else "正在恢复完整界面…")
+        mirror_window.close_video(process)
 
     def stop_mirror(self):
         device = self.selected_device()
@@ -1783,7 +1846,7 @@ class MirrorDesk(Desktop, tk.Tk):
         model = re.sub(r"[^\w-]+", "_", device.model or "").strip("_")[:64] or "Android"
         return f"{model}_{datetime.now():%Y%m%d_%H%M%S}.{extension}"
 
-    def capture_screenshot(self, *, edit=False):
+    def capture_screenshot(self):
         device = self.selected_device()
         if not device or device.state != "device":
             self.status.configure(text="截图需要已连接并授权的设备")
@@ -1830,46 +1893,31 @@ class MirrorDesk(Desktop, tk.Tk):
                 pass  # The original PNG can still be saved.
             result_queue.put((data, copied, None))
 
-        def complete(target=None, dialog_error=None):
+        def complete():
             try:
                 data, copied, error = result_queue.get_nowait()
             except queue.Empty:
-                self.after(16, complete, target, dialog_error)
+                self.after(16, complete)
                 return
             if error:
                 self.finish_capture(device.serial, "截图失败：" + error)
-                if target:
-                    messagebox.showerror("截图失败", error)
+                messagebox.showerror("截图失败", error)
                 return
-            self.offer_screenshot(device.serial, name, data, copied, edit, target, dialog_error)
-
-        def prompt():
-            # The native dialog may block Tk events. The worker uses no Tk calls.
-            try:
-                target = self.prompt_media_path(name)
-            except (tk.TclError, OSError) as exc:
-                complete(dialog_error=str(exc))
-            else:
-                complete(target)
+            self.offer_screenshot(device.serial, name, data, copied)
 
         threading.Thread(target=work, daemon=True).start()
-        self.after(0, complete if edit else prompt)
+        self.after(0, complete)
 
-    def offer_screenshot(self, serial, name, data, copied, edit, target, dialog_error):
+    def offer_screenshot(self, serial, name, data, copied):
+        self.last_capture_serial = serial
         self.last_capture = (name, data)
         self.edit_shot_button.configure(text="编辑截图" if copied else "未复制 · 编辑截图")
         if not self.edit_shot_button.winfo_manager():
             self.edit_shot_button.pack(side="right", before=self.status, padx=self.px(7))
         if not copied:
-            self.log("未能复制图片，仍可保存截图或进入编辑器重新复制")
-        if edit:
-            self.finish_capture(serial, "已复制截图，正在编辑" if copied else "正在编辑新截图")
-            self.edit_last_screenshot()
-        elif target:
-            self.write_media(serial, target, data, copied)
-        else:
-            text = f"保存窗口无法打开：{dialog_error}" if dialog_error else "已取消保存截图"
-            self.finish_capture(serial, ("已复制到剪贴板 · " if copied else "") + text)
+            self.log("未能复制图片，仍可在编辑器中保存或重新复制")
+        self.finish_capture(serial, "已复制截图，正在编辑" if copied else "正在编辑新截图")
+        self.edit_last_screenshot()
 
     def edit_last_screenshot(self):
         if not self.last_capture:
@@ -2075,7 +2123,7 @@ class MirrorDesk(Desktop, tk.Tk):
             self.save_config()
             body.master.destroy()
         self.make_button(body, "保存设置", apply, style="Primary.TButton").pack(fill="x")
-        self.center_window(body.master)
+        self.position_device(body.master, device.serial if device else self.option_serial)
 
     def stop_recording(self):
         device = self.selected_device()
@@ -2137,6 +2185,14 @@ class MirrorDesk(Desktop, tk.Tk):
         for raw_line in iter(process.stdout.readline, b""):
             line = decode_output(raw_line).strip()
             if line:
+                if kind == "投屏":
+                    texture = re.search(r"Texture:\s*(\d+x\d+)", line)
+                    if texture:
+                        process.video_size = texture[1]
+                    fps = re.search(r"(\d+)\s+fps\b(?:\s*\(\+(\d+) frames skipped\))?", line, re.I)
+                    if fps:
+                        process.live_fps = (time.monotonic(), fps[1], fps[2] or "0")
+                        continue
                 self.log(f"scrcpy[{serial}][{kind}]: {line}")
                 if kind == "投屏":
                     power = re.search(r"Device display turned (off|on)\b", line, re.I)
@@ -2184,6 +2240,27 @@ class MirrorDesk(Desktop, tk.Tk):
                         self.screen_off.set(False)
                     success = not code or process in self.stopping
                     self.status.configure(text="投屏已结束" if success else "投屏异常退出，请查看运行日志")
+                    restore = vars(process).pop("restore_view", None)
+                    if restore and not self.closing and self.option_serial == serial:
+                        self.start_mirror()
+                        new_video = self.processes.get(serial)
+                        if new_video:
+                            def reopen(attempt=0):
+                                if (self.closing or self.processes.get(serial) is not new_video
+                                        or self.option_serial != serial or new_video.poll() is not None
+                                        or new_video in self.stopping or self.projection_keys.page):
+                                    return
+                                hwnd = mirror_window.find_window(new_video)
+                                if hwnd:
+                                    if restore == "mini":
+                                        self.projection_keys.toggle_mini(new_video)
+                                    elif restore == "web":
+                                        self.projection_keys.apply(new_video, True)
+                                    else:
+                                        mirror_window.raise_restored_video(hwnd)
+                                elif attempt < 50:
+                                    self.after(100, reopen, attempt+1)
+                            self.after(300, reopen)
             self.stopping.discard(process)
             self.update_device_row(serial)
             if kind == "录制":
@@ -2423,6 +2500,13 @@ class MirrorDesk(Desktop, tk.Tk):
         if long:
             args.append("--longpress")
         self.run_device_command(device, args + ["KEYCODE_POWER"], timeout=5)
+
+    def scroll_command(self, serial, *args):
+        code, text = CommandRunner(lambda _: None).run(
+            [self.adb, "-s", serial, "shell", *map(str, args)], timeout=3)
+        if code:
+            raise RuntimeError(text or f"ADB 返回码 {code}")
+        return text
 
     def send_keyevent(self, keycode):
         device = self.selected_device()
@@ -2734,7 +2818,380 @@ class MirrorDesk(Desktop, tk.Tk):
         threading.Thread(target=work, daemon=True).start()
         return True
 
-    def push_file(self, runner, serial, path):
+    def open_performance(self):
+        d = self.selected_device()
+        if not d:
+            return
+        body = self.dialog_body("性能监测 · " + d.serial)
+        if body is None:
+            return
+        win = body.master
+        p = self.px
+        header = tk.Frame(body, bg="#173563", padx=p(18), pady=p(14))
+        header.pack(fill="x")
+        connection = tk.Label(header, text=f"{d.model or d.serial}   /   {d.transport}",
+                              bg="#173563", fg="#c3d8fc", anchor="w", font=("Microsoft YaHei UI", 10))
+        connection.pack(fill="x")
+        metrics = []
+        for i, label in enumerate(("实时帧率  FPS", "跳过帧数", "画面分辨率")):
+            card = tk.Frame(header, bg="#173563")
+            card.pack(side="left", fill="x", expand=True, pady=(p(12), 0))
+            tk.Label(card, text=label, bg="#173563", fg="#bcd1ee").pack(anchor="w")
+            metric = tk.Label(card, text="—", bg="#173563", fg="#73edd0" if i == 0 else "white",
+                              font=("Segoe UI", 19, "bold"))
+            metric.pack(anchor="w")
+            metrics.append(metric)
+        chart = tk.Canvas(body, height=p(82), bg="#173563", highlightthickness=0)
+        chart.pack(fill="x")
+        history = []
+        def plot():
+            chart.delete("all")
+            width = max(1, chart.winfo_width()-2*p(18))
+            ceiling = max([60] + [v for _, v in history])
+            chart.create_text(p(18), p(9), text="帧率趋势  ·  近 30 秒", fill="#c3d8fc", anchor="w")
+            chart.create_text(p(18)+width, p(9), text=f"{ceiling} FPS", fill="#c3d8fc", anchor="e")
+            top, bottom = p(23), max(p(24), chart.winfo_height()-p(10))
+            for y in (top, (top+bottom)//2, bottom):
+                chart.create_line(p(18), y, p(18)+width, y, fill="#31507b")
+            points = [(p(18)+width*(1-(history[-1][0]-t)/30), bottom-(bottom-top)*v/ceiling) for t,v in history]
+            if len(points)>1:
+                chart.create_line(*points, fill="#73edd0", width=p(2), joinstyle="round")
+            if points:
+                x,y = points[-1]
+                chart.create_oval(x-3,y-3,x+3,y+3,fill="#73edd0",outline="")
+        chart.bind("<Configure>", lambda _: plot())
+        extra = tk.BooleanVar(value=False)
+        line = ttk.Frame(body)
+        line.pack(fill="x", pady=p(14))
+        Switch(line, "详细监测", extra, lambda: None).pack(side="left")
+        ttk.Label(line, text="每 5 秒更新", style="Sub.TLabel").pack(side="right")
+        details = tk.Label(body, bg="#f1f6fc", fg="#324f76", anchor="center", pady=p(14),
+                           font=("Microsoft YaHei UI", 10))
+        details.pack(fill="x")
+        note = ttk.Label(body, style="Sub.TLabel", text="等待投屏窗口就绪")
+        note.pack(anchor="w", pady=(p(12), 0))
+        results = queue.SimpleQueue()
+        active = None
+        due = 0
+        pending = False
+
+        def sample(proc):
+            code, raw = CommandRunner(lambda _: None).run(
+                [self.adb, "-s", d.serial, "shell", "dumpsys battery; cat /proc/meminfo"], timeout=4)
+            def value(key, scale, unit):
+                m = re.search(r"(?m)^\s*" + key + r":\s*(-?\d+)", raw)
+                return f"{int(m[1])/scale:g}{unit}" if m else "—"
+            results.put((proc, "读取失败" if code else "    ·    ".join((
+                "电量 " + value("level", 1, "%"), "电池 " + value("temperature", 10, " ℃"),
+                "可用 " + value("MemAvailable", 1024, " MB")))))
+
+        def release():
+            nonlocal active
+            if active is not None and active.poll() is None:
+                hwnd = mirror_window.find_window(active)
+                if hwnd:
+                    mirror_window._shortcut(hwnd, [0x12, ord("I")])
+            active = None
+
+        def update():
+            nonlocal active, due, pending
+            if self.closing or not win.winfo_exists():
+                return
+            proc = self.processes.get(d.serial)
+            if proc is not None and proc.poll() is not None:
+                proc = None
+            if proc is not active:
+                release()
+                history.clear()
+                plot()
+                details.configure(text="等待监测")
+                due = 0
+                if proc is not None:
+                    hwnd = mirror_window.find_window(proc)
+                    if hwnd and mirror_window._shortcut(hwnd, [0x12, ord("I")]):
+                        active = proc
+            now = time.monotonic()
+            if active is not None:
+                stamp, fps, skipped = vars(active).get("live_fps", (0, "—", "—"))
+                size = vars(active).get("video_size", "等待画面")
+                if stamp and now-stamp < 3 and (not history or history[-1][0] != stamp):
+                    history.append((stamp, int(fps)))
+                    history[:] = [(t, v) for t,v in history if stamp-t <= 30]
+                    plot()
+                values = (fps, skipped, size.replace("x", " × ")) if now-stamp < 3 else ("—", "—", size)
+                note.configure(text="实时更新中   ·   静止画面帧率较低属正常现象")
+            else:
+                values = ("—", "—", "—")
+                note.configure(text="等待投屏窗口就绪")
+            for metric, value in zip(metrics, values):
+                metric.configure(text=value)
+            while not results.empty():
+                source, text = results.get()
+                pending = False
+                if active is source and extra.get():
+                    details.configure(text=text)
+            if not extra.get():
+                details.configure(text="开启后显示电量、电池温度和可用内存")
+                due = 0
+            elif active is not None and not pending and now >= due:
+                if not due:
+                    details.configure(text="正在读取…")
+                pending, due = True, now+5
+                threading.Thread(target=sample, args=(active,), daemon=True).start()
+            self.after(500, update)
+
+        win.bind("<Destroy>", lambda e: release() if e.widget == win else None, add=True)
+        _, _, _, maxh = self.dialog_limits(win)
+        overflow = win.winfo_reqheight() - maxh
+        if overflow > p(40):
+            header.configure(pady=p(5))
+            line.pack_configure(pady=p(5))
+            details.configure(pady=p(5))
+            win.update_idletasks()
+            overflow = win.winfo_reqheight() - maxh
+        if overflow > 0:
+            chart.configure(height=max(1, chart.winfo_reqheight()-overflow))
+        self.position_device(win, d.serial, 560)
+        plot()
+        update()
+
+    @staticmethod
+    def crop_bounds(box, width, height, rotation):
+        x, y, r, b = box
+        x, r = sorted((max(0, min(width, n)) for n in (x, r)))
+        y, b = sorted((max(0, min(height, n)) for n in (y, b)))
+        if rotation == 1:
+            x, y, r, b = height-b, x, height-y, r
+        elif rotation == 2:
+            x, y, r, b = width-r, height-b, width-x, height-y
+        elif rotation == 3:
+            x, y, r, b = y, width-r, b, width-x
+        w, h = (r-x)//2*2, (b-y)//2*2
+        if min(w, h) < 64:
+            return None
+        return f"{w}:{h}:{x//2*2}:{y//2*2}"
+
+    def toggle_mini(self):
+        proc = self.processes.get(self.option_serial)
+        if not proc or proc.poll() is not None:
+            self.status.configure(text="请先启动投屏，再切换迷你窗")
+            return
+        self.projection_keys.toggle_mini(proc)
+
+    def mini_settings(self):
+        from web_view import MiniView, mini_options, CORNERS
+        page = self.projection_keys.page
+        serial = self.option_serial
+        if not serial:
+            messagebox.showinfo("迷你悬浮窗", "请先在主页面选择已连接的手机。",
+                                parent=self.dialogs.get("设置", self))
+            return
+        body = self.dialog_body("迷你悬浮窗 · " + serial)
+        if body is None:
+            return
+        win = body.master
+        current = page if isinstance(page, MiniView) and page.serial == serial else None
+        options = current.options.copy() if current else mini_options(self, serial)
+        row = ttk.Frame(body)
+        row.pack(fill="x")
+        ttk.Label(row, text="画面宽度（像素）").pack(side="left")
+        width = ttk.Spinbox(row, from_=120, to=1600, increment=20, width=7)
+        width.set(options["width"])
+        width.pack(side="left", padx=8)
+        corner = ttk.Combobox(row, values=CORNERS, state="readonly", width=7)
+        corner.set(options["corner"])
+        corner.pack(side="right")
+        ttk.Label(row, text="贴靠  ").pack(side="right")
+        opacity = tk.IntVar(value=options["opacity"])
+        tk.Scale(body, from_=20, to=100, variable=opacity, orient="horizontal", label="不透明度 %", bg="white",
+                 highlightthickness=0, bd=0, troughcolor="#e3edff", activebackground=BLUE).pack(fill="x", pady=12)
+        flags = {}
+        for key, label in (("pin","窗口置顶"), ("hover","鼠标移入放大"), ("passthrough","鼠标穿透（仅本次）")):
+            flags[key] = tk.BooleanVar(value=options[key])
+            Switch(body, label, flags[key]).pack(anchor="w")
+        hint = ttk.Label(body, text="拖动顶部短条移动，右键打开设置。穿透时可从设备菜单退出。",
+                         style="Sub.TLabel", wraplength=self.px(380))
+        hint.pack(anchor="w", pady=12)
+        def apply():
+            try:
+                size = int(width.get())
+                if not 120 <= size <= 1600:
+                    raise ValueError()
+            except ValueError:
+                hint.configure(text="请输入 120 至 1600 之间的整数宽度")
+                return
+            options.update(width=size, corner=corner.get(), opacity=opacity.get(),
+                           **{k:v.get() for k,v in flags.items()})
+            self.config_data.setdefault("mini_windows", {})[serial] = {
+                k:v for k,v in options.items() if k != "passthrough"}
+            self.save_config()
+            active = self.projection_keys.page
+            if isinstance(active, MiniView) and active.serial == serial:
+                active.apply(options)
+            elif self.running(self.processes, serial):
+                self.projection_keys.toggle_mini(self.processes[serial], options)
+            else:
+                self.status.configure(text="已保存，请先投屏再打开迷你窗")
+            win.destroy()
+        self.make_button(body, "应用设置" if current else "保存并进入迷你窗", apply, style="Primary.TButton").pack(fill="x")
+        self.position_device(win, serial)
+
+    def position_device(self, win, serial, width=None, height=None, *, activate=True, owner=None):
+        """Place device tools by their video, or by the editor for nested tools."""
+        win.device_placement = (serial, width, height, owner)
+        if owner is None and win.transient():
+            win.transient("")
+        proc = self.processes.get(serial)
+        hwnd = None
+        if os.name == "nt":
+            if owner and owner.winfo_exists():
+                hwnd = mirror_window.user.GetAncestor(owner.winfo_id(), 2)
+            elif proc:
+                hwnd = mirror_window.find_window(proc)
+        bounds = mirror_window.window_bounds(hwnd) if hwnd else None
+        if not bounds:
+            self.center_window(win, width, height)
+        else:
+            left, top, right, bottom = bounds[0]
+            x, y, maxw, maxh = self.dialog_limits(win, hwnd)
+            width = min(self.px(width) if width else win.winfo_reqwidth(), maxw)
+            height = min(self.px(height) if height else win.winfo_reqheight(), maxh)
+            gap = self.px(12)
+            if right + gap + width <= x + maxw:
+                dx = right + gap
+            elif left - gap - width >= x:
+                dx = left - gap - width
+            else:
+                dx = (left + right - width)//2
+            dx = max(x, min(dx, x+maxw-width))
+            dy = max(y, min((top+bottom-height)//2, y+maxh-height))
+            win.geometry(f"{width}x{height}+{dx}+{dy}")
+        if activate:
+            win.deiconify()
+            win.attributes("-topmost", True)
+            win.lift()
+            win.focus_force()
+            win.after(250, lambda: win.attributes("-topmost", False))
+        return hwnd if bounds else None
+
+    def open_crop(self):
+        d = self.selected_device()
+        if not d:
+            return
+        title = "局部投屏 · " + d.serial
+        existing = self.dialogs.get(title)
+        if existing is not None and existing.winfo_exists():
+            self.position_device(existing, d.serial, activate=True)
+            return
+        body = self.dialog_body(title)
+        if body is None:
+            return
+        win = body.master
+        # The launcher can be minimized while the separate SDL window is active.
+        win.withdraw()
+        win.transient("")
+        hint = ttk.Label(body, text="正在读取手机画面…", style="Sub.TLabel")
+        hint.pack(anchor="w")
+        canvas = tk.Canvas(body, width=self.px(350), height=self.px(160), highlightthickness=0, cursor="crosshair")
+        canvas.pack(pady=10)
+        row = ttk.Frame(body)
+        row.pack(side="bottom", fill="x", before=canvas)
+        def save(value):
+            if self.running(self.processes, d.serial) and self.option_serial == d.serial:
+                win.destroy()
+                self.change_region(self.processes[d.serial], value)
+                return
+            if value:
+                self.crops[d.serial] = value
+            else:
+                self.crops.pop(d.serial, None)
+            self.status.configure(text=("已设置裁剪" if value else "已恢复完整画面") + "，下次启动投屏生效")
+            win.destroy()
+        ttk.Button(row, text="恢复完整画面", command=lambda: save(None)).pack(side="left")
+        detect = ttk.Button(row, text="识别视频区域", state="disabled")
+        detect.pack(side="left", padx=6)
+        apply = ttk.Button(row, text="应用选区", state="disabled", style="Primary.TButton")
+        apply.pack(side="right")
+        anchor = self.position_device(win, d.serial, activate=True)
+
+        def show(data, width, height, scale, rotation, preview):
+            if not win.winfo_exists():
+                return
+            canvas.image = tk.PhotoImage(data=data, format="PPM")
+            canvas.configure(width=canvas.image.width(), height=canvas.image.height())
+            canvas.create_image(0, 0, image=canvas.image, anchor="nw")
+            box = canvas.create_rectangle(0, 0, 0, 0, outline="#20aaff", width=3)
+            hint.configure(text="拖框或识别播放中的视频 · 应用时重新投屏")
+            def start(e):
+                canvas.start = e.x, e.y
+                canvas.coords(box, e.x, e.y, e.x, e.y)
+                apply.configure(state="disabled")
+            def move(e):
+                if not hasattr(canvas, "start"):
+                    return
+                select((*canvas.start, e.x, e.y))
+            def select(points):
+                canvas.coords(box, *points)
+                value = self.crop_bounds([round(n/scale) for n in points], width, height, rotation)
+                apply.configure(state="normal" if value else "disabled", command=lambda: save(value))
+                hint.configure(text=("选区 " + value.replace(":", " × ", 1).split(":", 1)[0] +
+                                     " · 应用时重新投屏") if value else "选区至少需 64 × 64 像素")
+            def suggest():
+                detect.configure(state="disabled")
+                hint.configure(text="正在对比视频画面…")
+                def done(rect):
+                    if not win.winfo_exists():
+                        return
+                    detect.configure(state="normal")
+                    if rect:
+                        select(rect)
+                    else:
+                        hint.configure(text="未发现明显播放区域，请手动框选")
+                def compare():
+                    rect = None
+                    try:
+                        import cv2
+                        shot = subprocess.run([self.adb, "-s", d.serial, "exec-out", "screencap", "-p"],
+                            capture_output=True, timeout=12, creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+                        other = shot_editor.decode(shot.stdout)
+                        if other.shape[:2] == (height, width):
+                            rect = shot_editor.video_region(preview, cv2.resize(other, preview.shape[1::-1], interpolation=cv2.INTER_AREA))
+                    except Exception as exc:
+                        self.log(f"视频识别失败 {exc}")
+                    if not self.closing:
+                        self.after(0, done, rect)
+                threading.Thread(target=compare, daemon=True).start()
+            detect.configure(state="normal", command=suggest)
+            canvas.bind("<Button-1>", start)
+            canvas.bind("<B1-Motion>", move)
+            canvas.bind("<ButtonRelease-1>", move)
+            self.position_device(win, d.serial, activate=False)
+
+        _, _, available_w, available_h = self.dialog_limits(win, anchor)
+        maxw = max(1, min(int(available_w*.72), available_w-self.px(42)))
+        maxh = max(1, available_h - (win.winfo_reqheight()-canvas.winfo_reqheight()) - self.px(4))
+        def work():
+            try:
+                import cv2
+                adb = [self.adb, "-s", d.serial]
+                _, raw = CommandRunner(lambda _: None).run(adb+["shell", "dumpsys input | grep -m1 SurfaceOrientation"], timeout=5)
+                rotation = re.search(r"SurfaceOrientation:\s*([0-3])", raw)
+                shot = subprocess.run(adb+["exec-out", "screencap", "-p"], capture_output=True, timeout=12,
+                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                image = shot_editor.decode(shot.stdout)
+                h, w = image.shape[:2]
+                scale = min(maxw/w, maxh/h, 1)
+                small = cv2.resize(image, (round(w*scale), round(h*scale)), interpolation=cv2.INTER_AREA)
+                data = cv2.imencode(".ppm", small)[1].tobytes()
+                if not self.closing:
+                    self.after(0, show, data, w, h, scale, int(rotation[1]) if rotation else 0, small)
+            except Exception as exc:
+                self.log(f"裁剪预览失败 {exc}")
+                if not self.closing:
+                    self.after(0, lambda: win.winfo_exists() and hint.configure(text="无法读取画面，请重新连接后再试"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def push_file(self, runner, serial, path, pictures=False):
         # Some Windows adb builds truncate Unicode basenames when given a directory.
         # Upload to an ASCII path first and let Android apply the final name.
         try:
@@ -2742,12 +3199,25 @@ class MirrorDesk(Desktop, tk.Tk):
         except OSError as error:
             return 1, str(error)
         adb = [self.adb, "-s", serial]
-        temp = "/sdcard/Download/.mirrordesk-" + uuid.uuid4().hex
-        dest = shlex.quote("/sdcard/Download/" + path.name)
+        folder = "/sdcard/Download/"
+        if pictures:
+            folder = "/sdcard/Pictures/"
+            result = runner.run(adb + ["shell", "mkdir", "-p", folder])
+            if result[0]:
+                return result
+        temp = folder + ".mirrordesk-" + uuid.uuid4().hex
+        dest = shlex.quote(folder + path.name)
         result = runner.run(adb + ["push", str(path), temp], timeout=max(120, 60+size//524288))
         if result[0] == 0:
-            check = (f'test "$(stat -c %s {temp})" = {size} && test ! -d {dest} && '
-                     f'mv -f {temp} {dest} && test "$(stat -c %s {dest})" = {size}')
+            if pictures:
+                alternate = shlex.quote(folder + path.stem + "-" + uuid.uuid4().hex[:8] + path.suffix)
+                check = (f'dst={dest}; if test -e "$dst"; then dst={alternate}; fi; '
+                         f'test "$(stat -c %s {temp})" = {size} && mv -n {temp} "$dst" && '
+                         f'test ! -e {temp} && test "$(stat -c %s "$dst")" = {size} && '
+                         '(am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file://$dst" >/dev/null || true)')
+            else:
+                check = (f'test "$(stat -c %s {temp})" = {size} && test ! -d {dest} && '
+                         f'mv -f {temp} {dest} && test "$(stat -c %s {dest})" = {size}')
             result = runner.run(adb + ["shell", check])
         if result[0]:
             runner.run(adb + ["shell", "rm", "-f", temp])
@@ -2762,22 +3232,22 @@ class MirrorDesk(Desktop, tk.Tk):
                  if line and line not in (".", "..", "./", "../") and query in line.casefold()]
         return sorted(items, key=lambda item: (not item[1], item[0].casefold()))
 
-    def open_file_browser(self):
+    def open_file_browser(self, images=False):
         device = self.selected_device()
         if not device or device.state != "device":
             self.status.configure(text="请先选择已连接并授权的手机")
             return
-        dialog = self.new_dialog(("files", device.serial))
+        dialog = self.new_dialog(("images" if images else "files", device.serial))
         if dialog is None:
             return
-        dialog.title("手机文件 · " + (device.model or device.serial))
+        dialog.title(("图片互传 · " if images else "手机文件 · ") + (device.model or device.serial))
         dialog.transient(self)
         dialog.bind("<Escape>", lambda _: dialog.destroy())
         p = self.px
         dialog.minsize(p(560), p(345))
         body = ttk.Frame(dialog, padding=p(14))
         body.pack(fill="both", expand=True)
-        path = tk.StringVar(value="/sdcard/Download")
+        path = tk.StringVar(value="/sdcard/Pictures" if images else "/sdcard/Download")
         query = tk.StringVar()
         folder, output, displayed = "", "", []
         busy = False
@@ -2796,6 +3266,10 @@ class MirrorDesk(Desktop, tk.Tk):
         downloads = self.make_button(nav, "下载目录", lambda: refresh("/sdcard/Download"), style="Link.TButton")
         home.pack(side="left")
         downloads.pack(side="left")
+        extensions = (".jpeg", ".jpg", ".png", ".webp", ".gif", ".bmp", ".heic", ".heif", ".avif")
+        if images:
+            for label, target in (("相册", "/sdcard/DCIM"), ("图片", "/sdcard/Pictures")):
+                self.make_button(nav, label, lambda dest=target: refresh(dest), style="Link.TButton").pack(side="left")
         search = ttk.Entry(nav, textvariable=query, width=18)
         search.pack(side="right")
         ttk.Label(nav, text="筛选", style="Sub.TLabel").pack(side="right", padx=p(6))
@@ -2806,6 +3280,34 @@ class MirrorDesk(Desktop, tk.Tk):
         result.pack(side="left", fill="x", expand=True)
         choose = self.make_button(actions, "下载选中文件", lambda: open_item(), style="Primary.TButton")
         choose.pack(side="right")
+        if images:
+            def upload():
+                if busy or "file_transfer" in self.busy:
+                    result.configure(text="请等待当前传输完成")
+                    return
+                files = filedialog.askopenfilenames(parent=dialog, title="发送图片到手机 Pictures",
+                    filetypes=[("图片", " ".join("*"+ext for ext in extensions))])
+                if not files or not all(f.lower().endswith(extensions) for f in files):
+                    return
+                set_busy(True)
+                self.set_action_busy("file_transfer", True)
+                result.configure(text="正在发送图片…")
+                def work():
+                    runner = CommandRunner(self.log)
+                    count = 0
+                    try:
+                        for file in files:
+                            if not self.push_file(runner, device.serial, Path(file), pictures=True)[0]:
+                                count += 1
+                    finally:
+                        def done():
+                            self.set_action_busy("file_transfer", False)
+                            if dialog.winfo_exists():
+                                set_busy(False)
+                                result.configure(text=f"已发送 {count}/{len(files)} 张到 Pictures，刷新查看")
+                        self.after(0, done)
+                threading.Thread(target=work, daemon=True).start()
+            self.make_button(actions, "发送图片到手机", upload).pack(side="right", padx=p(6))
         listing = ttk.Treeview(body, columns=("name", "type"), show="headings", selectmode="browse")
         listing.heading("name", text="名称", anchor="w")
         listing.heading("type", text="类型")
@@ -2820,7 +3322,7 @@ class MirrorDesk(Desktop, tk.Tk):
         def selection(_event=None):
             current = listing.selection()
             item = displayed[int(current[0])] if current else None
-            choose.configure(text="打开文件夹" if item and item[1] else "下载选中文件",
+            choose.configure(text="打开文件夹" if item and item[1] else ("保存图片到电脑" if images else "下载选中文件"),
                              state="normal" if item and not busy else "disabled")
             return item
 
@@ -2837,6 +3339,8 @@ class MirrorDesk(Desktop, tk.Tk):
             if busy or not dialog.winfo_exists():
                 return
             displayed = self.phone_entries(output, query.get())
+            if images:
+                displayed = [(n, d) for n, d in displayed if d or n.lower().endswith(extensions)]
             listing.delete(*listing.get_children())
             for n, (name, directory) in enumerate(displayed):
                 listing.insert("", "end", iid=str(n), values=(name, "文件夹" if directory else "文件"),
@@ -2907,7 +3411,7 @@ class MirrorDesk(Desktop, tk.Tk):
         listing.bind("<Return>", lambda _: open_item())
         listing.bind("<BackSpace>", lambda _: parent.invoke())
         dialog.bind("<Control-f>", lambda _: search.focus_set())
-        self.center_window(dialog, 665, 490)
+        self.position_device(dialog, device.serial, 665, 490)
         refresh()
 
     def install_apk(self):
@@ -2931,7 +3435,7 @@ class MirrorDesk(Desktop, tk.Tk):
             return
         dialog.title("卸载应用 · " + (device.model or device.serial))
         dialog.transient(self)
-        self.center_window(dialog, 660, 510)
+        self.position_device(dialog, device.serial, 660, 510)
         body = ttk.Frame(dialog, padding=16)
         body.pack(fill="both", expand=True)
         header = ttk.Frame(body)
@@ -3061,8 +3565,7 @@ class MirrorDesk(Desktop, tk.Tk):
         if dialog is None:
             return
         dialog.title("ADB Shell · " + device.serial)
-        self.center_window(dialog, 790, 530)
-        dialog.transient(self)
+        self.position_device(dialog, device.serial, 790, 530)
         body = ttk.Frame(dialog, padding=12)
         body.pack(fill="both", expand=True)
         tools = ttk.Frame(body)
@@ -3248,6 +3751,8 @@ class MirrorDesk(Desktop, tk.Tk):
             self.bell()
             return
         self.closing = True
+        if getattr(self, "camera_session", None):
+            self.camera_session.cancel()
         self.remember_keyboard()
         for serial, process in self.processes.items():
             self.remember_video(serial, process)
@@ -3291,25 +3796,78 @@ class MirrorDesk(Desktop, tk.Tk):
         self.last_local_clipboard = text
         self.status.configure(text="已同步手机剪贴板到电脑")
 
+    def run_shortcut(self, action, process=None):
+        if process is not None:
+            serial = next((s for s, p in self.processes.items() if p is process), None)
+            if not serial or not self.tree.exists(serial):
+                return
+            if self.option_serial != serial:
+                self.tree.selection_set(serial)
+                self.update_selection()
+        else:
+            process = self.processes.get(self.option_serial)
+        if action == "passthrough":
+            from web_view import MiniView
+            page = self.projection_keys.page
+            if isinstance(page, MiniView) and page.video.process is process:
+                page.apply(dict(page.options, passthrough=not page.options["passthrough"]))
+        elif action == "restore" and process:
+            self.restore_full_view(process)
+        elif action == "crop":
+            self.open_crop()
+        elif action == "mini" and process:
+            self.projection_keys.toggle_mini(process)
+        elif action == "web":
+            if process:
+                self.projection_keys.apply(process, True)
+            else:
+                self.status.configure(text="请先开始投屏")
+        elif action in ("edit", "screenshot"):
+            self.capture_screenshot()
+        elif action == "mirror":
+            self.start_mirror()
+        elif action == "record":
+            self.toggle_recording()
+        elif action == "fullscreen":
+            self.toggle_video_fullscreen()
+        elif process and process.poll() is None:
+            for symbol, _, callback in self.sidebar.actions:
+                if symbol == action:
+                    callback()
+                    break
+
     def configure_shortcuts(self, silent=False):
-        defaults = {"mirror": "<Control-m>", "screenshot": "<Control-Shift-s>", "record": "<Control-r>", "fullscreen": "<F11>"}
-        configured = self.config_data.get("shortcuts", defaults)
-        if not isinstance(configured, dict):
-            configured = defaults
-        configured = {key: configured.get(key, value) for key, value in defaults.items()}
-        self.config_data["shortcuts"] = configured
-        for sequence, _funcid in self.shortcut_bindings:
-            self.unbind(sequence, _funcid)
+        saved = self.config_data.get("shortcuts")
+        saved = saved if isinstance(saved, dict) else {}
+        configured = {}
+        for sequence, handler in self.shortcut_bindings:
+            self.unbind(sequence, handler)
         self.shortcut_bindings = []
-        actions = {"mirror": self.start_mirror, "screenshot": self.capture_screenshot,
-                   "record": self.toggle_recording, "fullscreen": self.toggle_video_fullscreen}
-        for action, sequence in configured.items():
-            if action in actions and isinstance(sequence, str) and sequence.startswith("<"):
-                try:
-                    handler = self.bind(sequence, lambda _event, command=actions[action]: command(), add=True)
-                    self.shortcut_bindings.append((sequence, handler))
-                except tk.TclError:
-                    self.log(f"已跳过无效快捷键 {sequence}")
+        bindings = []
+        used = set()
+        for action, (_, default) in SHORTCUTS.items():
+            seq = saved.get(action, default)
+            if not isinstance(seq, str):
+                seq = default
+            configured[action] = seq
+            if not seq or not seq.startswith("<"):
+                continue
+            code = shortcut_code(seq)
+            if code:
+                if code in used or code == (0, 0x73):
+                    continue
+                used.add(code)
+                seq = shortcut_sequence(*code) or seq
+                # Keep scrcpy's native F11 handler and leave start-mirroring in the main UI.
+                if action != "mirror" and code != (0, 0x7A):
+                    bindings.append((action, *code))
+            try:
+                handler = self.bind(seq, lambda _, a=action: self.run_shortcut(a), add=True)
+                self.shortcut_bindings.append((seq, handler))
+            except tk.TclError:
+                self.log(f"已跳过无效快捷键 {seq}")
+        self.config_data["shortcuts"] = configured
+        self.projection_keys.bindings = tuple(bindings)
         if not silent:
             self.status.configure(text="快捷键配置已保存")
 
@@ -3317,38 +3875,74 @@ class MirrorDesk(Desktop, tk.Tk):
         dialog = self.new_dialog("shortcuts")
         if dialog is None:
             return
-        dialog.title("快捷键配置"); dialog.resizable(False, False); dialog.transient(self)
-        body = ttk.Frame(dialog, padding=16); body.pack(fill="both", expand=True)
-        current = self.config_data.get("shortcuts", {})
-        fields = [("mirror", "开始投屏"), ("screenshot", "保存截图"), ("record", "开始 / 停止录制"), ("fullscreen", "投屏全屏")]
-        values = {}
-        for row, (key, label) in enumerate(fields):
-            ttk.Label(body, text=label).grid(row=row, column=0, sticky="w", padx=(0, 12), pady=5)
-            values[key] = tk.StringVar(value=current.get(key, {"mirror": "<Control-m>", "screenshot": "<Control-Shift-s>", "record": "<Control-r>", "fullscreen": "<F11>"}[key]))
-            ttk.Entry(body, textvariable=values[key], width=28).grid(row=row, column=1, pady=5)
-        hint = ttk.Label(body, text="格式示例：<Control-m>、<Control-Shift-s>、<F11>", style="Sub.TLabel")
-        hint.grid(row=len(fields), column=0, columnspan=2, sticky="w", pady=(8, 4))
+        dialog.title("快捷键配置")
+        dialog.resizable(False, False)
+        dialog.transient(self)
+        body = ttk.Frame(dialog, padding=16)
+        body.pack(fill="both", expand=True)
+        current = self.config_data["shortcuts"]
+        values = dict(current)
+        fields = {}
+        help_text = "点击输入框后按组合键或功能键，退格清除。F4 保留给投屏切换。"
+        hint = ttk.Label(body, text=help_text, style="Sub.TLabel")
+        hint.grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 10))
+
+        def show(key, seq):
+            values[key] = seq
+            text = (seq or "").strip("<>").replace("Control", "Ctrl").replace("-", "+")
+            fields[key].set(text[:-1] + text[-1:].upper() if text else "未设置")
+
+        def capture(event, key):
+            if event.keysym == "Tab":
+                return
+            if event.keysym in ("BackSpace", "Escape"):
+                show(key, "")
+                hint.configure(text=help_text)
+                return "break"
+            if event.keycode in (16, 17, 18):
+                return "break"
+            mod = (2 if event.state & 4 else 0) | (1 if event.state & 0x20008 else 0) | (event.state & 1)*4
+            seq = shortcut_sequence(mod, event.keycode)
+            if not seq or seq in ("<F4>", "<Alt-F4>") or (seq == "<F11>" and key != "fullscreen"):
+                hint.configure(text="请选择其他组合键。单键仅支持功能键，F11 用于全屏。")
+            else:
+                show(key, seq)
+                hint.configure(text=help_text)
+            return "break"
+
+        rows = (len(SHORTCUTS) + 1) // 2
+        for i, (key, (label, default)) in enumerate(SHORTCUTS.items()):
+            row, col = 1 + i % rows, 2 * (i // rows)
+            ttk.Label(body, text=label).grid(row=row, column=col, sticky="w", padx=(0, 8), pady=4)
+            fields[key] = tk.StringVar()
+            show(key, current.get(key, default))
+            entry = ttk.Entry(body, textvariable=fields[key], width=18, state="readonly", cursor="hand2")
+            entry.grid(row=row, column=col+1, padx=(0, 16), pady=4)
+            entry.bind("<Button-1>", lambda e: e.widget.focus_set())
+            entry.bind("<KeyPress>", lambda e, k=key: capture(e, k))
+
+        def reset():
+            for key, (_, default) in SHORTCUTS.items():
+                show(key, default)
+            hint.configure(text=help_text)
+
         def save():
-            new_values = {key: variable.get().strip() for key, variable in values.items()}
-            if any(seq in ("<F4>", "<Key-F4>", "<KeyPress-F4>") for seq in new_values.values()):
-                hint.configure(text="F4 已用于投屏窗口，请选择其他按键")
-                return
-            if any(not value.startswith("<") or not value.endswith(">") for value in new_values.values()):
-                hint.configure(text="快捷键格式必须使用尖括号，例如 <Control-m>")
-                return
-            if len(set(new_values.values())) != len(new_values):
-                hint.configure(text="请为不同功能设置不同的快捷键")
-                return
-            try:
-                for seq in new_values.values():
-                    dialog.bind(seq, lambda _: None)
-                    dialog.unbind(seq)
-            except tk.TclError:
-                hint.configure(text="无法识别快捷键，请检查按键名称")
-                return
-            self.config_data["shortcuts"] = new_values
-            self.save_config(); self.configure_shortcuts(); dialog.destroy()
-        ttk.Button(body, text="保存", style="Primary.TButton", command=save).grid(row=len(fields) + 1, column=0, pady=(8, 0), sticky="w")
+            seen = {}
+            for key, value in values.items():
+                if not value:
+                    continue
+                code = shortcut_code(value) or value
+                if code in seen:
+                    hint.configure(text=f"“{seen[code]}”与“{SHORTCUTS[key][0]}”使用了相同快捷键")
+                    return
+                seen[code] = SHORTCUTS[key][0]
+            self.config_data["shortcuts"] = values
+            self.save_config()
+            self.configure_shortcuts()
+            dialog.destroy()
+
+        ttk.Button(body, text="恢复默认", command=reset).grid(row=rows+1, column=0, pady=(12, 0), sticky="w")
+        ttk.Button(body, text="保存", style="Primary.TButton", command=save).grid(row=rows+1, column=3, pady=(12, 0), sticky="e")
 
     def batch_screenshot(self):
         device = self.selected_device()

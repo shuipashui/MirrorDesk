@@ -6,6 +6,7 @@ from tkinter import ttk
 from symbols import icon
 from sidebar import Sidebar
 import app_projection
+import phone_camera
 
 
 INK = "#13243d"
@@ -213,13 +214,17 @@ class Desktop:
         left.bind("<Configure>", lambda e: self.network_hint.configure(wraplength=max(p(165), e.width-p(60))))
         listing = ttk.Frame(left)
         listing.pack(fill="both", expand=True, pady=(p(0), p(10)))
-        self.tree = ttk.Treeview(listing, columns=("device", "link", "state"), show="headings",
+        self.tree = ttk.Treeview(listing, columns=("device", "link", "state", "more"), show="headings",
                                  height=3, selectmode="browse")
-        for key, label, width in [("device", "设备", 88), ("link", "连接", 55), ("state", "状态", 64)]:
+        for key, label, width in [("device", "设备", 72), ("link", "连接", 46), ("state", "状态", 69),
+                                  ("more", "", 40)]:
             self.tree.heading(key, text=label)
             self.tree.column(key, width=p(width), minwidth=p(width), stretch=key == "device", anchor="center")
         self.tree.bind("<<TreeviewSelect>>", lambda _: self.update_selection())
-        self.tree.bind("<Double-1>", lambda e: self.activate_device() if self.tree.identify_row(e.y) else None)
+        self.tree.bind("<Motion>", self.device_hover)
+        self.tree.bind("<Button-1>", self.device_click)
+        self.tree.bind("<Double-1>", lambda e: self.device_click(e, double=True))
+        self.tree.bind("<Shift-F10>", lambda _: self.device_menu(self.tree.focus()))
         self.tree.bind("<Return>", lambda _: self.activate_device())
         self.tree.pack(fill="both", expand=True)
         self.tree_scroll = ttk.Scrollbar(listing, command=self.tree.yview)
@@ -234,7 +239,7 @@ class Desktop:
         self.main_action = self.make_button(actions, "开始投屏", self.toggle_mirror, style="Primary.TButton")
         self.main_action.pack(side="left", fill="x", expand=True, ipady=p(4))
         self.capture_action = self.make_button(actions, "截图", self.capture_screenshot, action_key="screenshot")
-        self.capture_action.bind("<Button-3>", lambda _: self.capture_screenshot(edit=True))
+        self.capture_action.bind("<Button-3>", lambda _: self.capture_screenshot())
         self.capture_action.pack(side="left", padx=p(10), ipady=p(4), ipadx=p(9))
         self.record_action = self.make_button(actions, "录制", self.toggle_recording)
         self.record_action.pack(side="left", ipady=p(4), ipadx=p(9))
@@ -358,7 +363,28 @@ class Desktop:
             for btn, _ in self.quick_buttons[:4]:
                 btn.configure(compound="left" if compact else "top")
         self.bind("<Configure>", resize, add=True)
+        self.setup_pointer_buttons(self)
         self.update_selection()
+
+    def setup_pointer_buttons(self, parent):
+        # Keep Tab traversal and keyboard focus rings. A mouse press only needs
+        # the pressed state; ttk's normal release binding still invokes the action.
+        for widget in parent.winfo_children():
+            if isinstance(widget, tk.Toplevel):
+                continue
+            if isinstance(widget, (ttk.Button, ttk.Checkbutton)):
+                widget.bind("<ButtonPress-1>", self.pointer_press, add=True)
+            elif isinstance(widget, (tk.Button, tk.Radiobutton)):
+                widget.configure(highlightthickness=0)
+            else:
+                self.setup_pointer_buttons(widget)
+
+    def pointer_press(self, event):
+        button = event.widget
+        if button.instate(["!disabled"]):
+            self.focus_set()
+            button.state(["pressed"])
+        return "break"
 
     def set_media_icon(self, playing):
         if playing is not self.media_playing:
@@ -384,6 +410,10 @@ class Desktop:
         if existing is not None and existing.winfo_exists():
             if existing.state() in ("withdrawn", "iconic"):
                 existing.deiconify()
+            if hasattr(existing, "device_placement"):
+                serial, width, height, owner = existing.device_placement
+                self.position_device(existing, serial, width, height, owner=owner)
+                return None
             existing.lift()
             (existing.focus_lastfor() or existing).focus_set()
             return None
@@ -453,20 +483,30 @@ class Desktop:
         if body is None:
             return
         p = self.px
-        ttk.Label(body, text="投屏键盘直输", style="Section.TLabel").pack(anchor="w")
-        ttk.Label(body, text="点投屏里的输入框即可打字。更改后重新投屏生效。", style="Sub.TLabel").pack(
-            anchor="w", pady=(p(3), p(8)))
+        def divider():
+            tk.Frame(body, bg=LINE, height=1).pack(fill="x", pady=p(12))
+
+        def section(title):
+            header = ttk.Frame(body)
+            header.pack(fill="x")
+            tk.Frame(header, bg=BLUE, width=p(3), height=p(14)).pack(side="left", padx=(0, p(7)))
+            ttk.Label(header, text=title, style="Section.TLabel").pack(side="left")
+            return header
+
+        keyboard = section("投屏键盘直输")
+        ttk.Label(keyboard, text="键鼠设置在重新投屏后生效", style="Sub.TLabel").pack(side="right")
         modes = ttk.Frame(body)
-        modes.pack(fill="x")
-        hint = ttk.Label(body, style="Sub.TLabel", wraplength=p(460))
+        modes.pack(fill="x", pady=(p(9), 0))
+        width = min(p(560), body.winfo_screenwidth() - p(30))
+        hint = ttk.Label(body, style="Sub.TLabel", anchor="w", wraplength=width - 2*p(20) - 6)
         def describe():
             note = {
-                "pc": "用 Windows 输入法选字。中文通过手机剪贴板粘贴，会覆盖手机剪贴板。",
-                "phone": "手机将电脑键盘识别为外接键盘。请在手机输入法中开启实体键盘中文输入。",
+                "pc": "使用 Windows 输入法选字，粘贴中文会覆盖手机剪贴板。",
+                "phone": "请在手机输入法设置中开启实体键盘中文输入。",
                 "keys": "直接发送按键，适合游戏和长按操作。",
             }[self.keyboard_mode.get()]
             if self.keyboard_mode.get() == "pc" and not self.direct_client().is_file():
-                note = "缺少内置 scrcpy-direct.exe，电脑选字不可用。请重新解压完整便携包。"
+                note = "缺少 scrcpy-direct.exe，请重新解压完整便携包。"
             hint.configure(text=note)
         def choose():
             self.save_controls()
@@ -475,29 +515,107 @@ class Desktop:
             modes.columnconfigure(i, weight=1, uniform="keyboard")
             tk.Radiobutton(modes, text=label, value=mode, variable=self.keyboard_mode,
                            indicatoron=False, relief="flat", offrelief="flat", bd=0, pady=p(8),
-                           fg=INK, bg=SOFT, selectcolor="#cbdfff", activebackground="#e1ebff",
+                           fg=INK, bg=SOFT, selectcolor="#d9e7ff", activebackground="#e1ebff",
                            cursor="hand2", command=choose).grid(
                                row=0, column=i, sticky="ew", padx=(p(4) if i else 0, 0))
         describe()
-        hint.pack(anchor="w", pady=(p(6), p(14)))
-        ttk.Label(body, text="鼠标控制", style="Section.TLabel").pack(anchor="w")
-        mouse = ttk.Combobox(body, textvariable=self.control_mode, state="readonly",
+        hint.pack(fill="x", pady=(p(7), 0))
+        divider()
+        mouse = ttk.Combobox(section("鼠标控制"), textvariable=self.control_mode, state="readonly",
                              values=["系统 API（默认）", "HID 兼容模式"])
-        mouse.pack(fill="x", pady=(p(6), p(5)))
+        mouse.pack(side="right")
         mouse.bind("<<ComboboxSelected>>", lambda _: self.save_controls())
-        ttk.Label(body, text="鼠标无法控制手机时可切换为 HID，重新投屏生效。", style="Sub.TLabel").pack(anchor="w")
-        Switch(body, "F4 最小化和恢复投屏", self.f4_enabled, self.projection_keys.configure).pack(
-            anchor="w", pady=(self.px(12), 0))
+        ttk.Label(body, text="鼠标无法操作手机时，可切换到 HID 兼容模式。", style="Sub.TLabel").pack(
+            anchor="w", pady=(p(5), 0))
+        divider()
+        section("投屏窗口")
+        window_controls = ttk.Frame(body)
+        window_controls.pack(fill="x", pady=(p(5), 0))
+        Switch(window_controls, "F4 最小化和恢复投屏", self.f4_enabled,
+               self.projection_keys.configure).pack(side="left")
+        self.make_button(window_controls, "迷你悬浮窗设置", self.mini_settings,
+                         style="Soft.TButton").pack(side="right")
         ttk.Label(body, textvariable=self.f4_note,
                   style="Sub.TLabel").pack(anchor="w")
         row = ttk.Frame(body)
-        row.pack(fill="x", pady=(20, 0))
+        divider()
+        row.pack(fill="x")
         for label, fn in [("快捷键", self.open_shortcut_settings), ("录制设置", self.open_recording_settings),
                           ("控制诊断", self.diagnose_control),
                           ("工具路径", self.choose_tools)]:
             self.make_button(row, label, fn).pack(side="left", padx=(0, 7))
         self.make_button(row, "完成", body.master.destroy, style="Primary.TButton").pack(side="right")
-        self.center_window(body.master)
+        self.center_window(body.master, width=560)
+        # Let Tk adjust height when hints wrap at a different display scaling.
+        body.master.minsize(width, 1)
+        body.master.geometry("")
+
+    def device_hover(self, event):
+        row = self.tree.identify_row(event.y)
+        over = row and self.tree.identify_column(event.x) == "#4" and self.tree.set(row, "more")
+        cursor = "hand2" if over else ""
+        if str(self.tree.cget("cursor")) != cursor:
+            self.tree.configure(cursor=cursor)
+
+    def device_click(self, event, double=False):
+        row = self.tree.identify_row(event.y)
+        if not row:
+            return
+        if self.tree.identify_column(event.x) == "#4":
+            if self.tree.set(row, "more"):
+                self.device_menu(row)
+            return "break"
+        if double:
+            self.activate_device()
+            return "break"
+
+    def device_menu(self, serial):
+        tree, p = self.tree, self.px
+        if not serial or not tree.exists(serial) or not tree.set(serial, "more"):
+            return
+        tree.selection_set(serial)
+        tree.focus(serial)
+        tree.see(serial)
+        self.update_selection()
+        bounds = tree.bbox(serial, "more")
+        device = self.selected_device_silent()
+        if not bounds or not device or device.serial != serial:
+            return
+        x, y, width, height = bounds
+        menu = getattr(self, "_device_menu", None)
+        if menu:
+            menu.destroy()
+        self._device_menu = menu = tk.Menu(self, tearoff=False, bd=0, relief="flat",
+                                           bg=WHITE, fg=INK, activebackground="#e6efff",
+                                           activeforeground=BLUE, font=(FONT, 10))
+        menu.add_command(label="  " + (device.model or serial)[:26], state="disabled")
+        menu.add_separator()
+
+        def run(command):
+            if not tree.exists(serial) or not tree.set(serial, "more"):
+                self.status.configure(text="该设备已断开，请重新连接")
+                return
+            tree.selection_set(serial)
+            tree.focus(serial)
+            self.update_selection()
+            command()
+
+        for symbol, text, command in [
+                ("video_camera", "摄像头投屏", lambda: phone_camera.open_camera(self)),
+                ("app_window", "应用投屏", lambda: app_projection.picker(self)),
+                ("graph", "性能监测", self.open_performance),
+                ("folder", "图片互传", lambda: self.open_file_browser(images=True)),
+                ("crop", "局部投屏", self.open_crop),
+                ("mini", "切换迷你窗", self.toggle_mini),
+                ("camera", "截图编辑", lambda: self.capture_screenshot()),
+                ("record", "录制设置", lambda: self.open_recording_settings(device))]:
+            menu.add_command(label=f"   {text}      ", image=icon(self, symbol, p(20)),
+                             compound="left", command=lambda fn=command: run(fn))
+        try:
+            menu.tk_popup(tree.winfo_rootx()+x+width//2, tree.winfo_rooty()+y+height-p(4))
+        finally:
+            menu.grab_release()
+        return "break"
 
     def activate_device(self):
         d = self.selected_device_silent()
@@ -566,7 +684,8 @@ class Desktop:
                                      state="normal" if (ready or record) and not finalizing else "disabled")
         page = self.projection_keys.page
         if page and page.window.winfo_exists():
-            page.sync_record_button()
+            if hasattr(page, "sync_record_button"):
+                page.sync_record_button()
         active = sum(p.poll() is None for p in (*self.processes.values(), *self.recordings.values(), *self.app_windows.values()))
         if active > 1 or active > int(mirror) + int(record):
             if not self.stop_all.winfo_manager():
@@ -605,4 +724,4 @@ class Desktop:
     def device_values(self, d):
         session = self.session_label(d.serial)
         state = STATES.get(d.state, d.state) if session == "空闲" else session.replace("投屏中 / 录制中", "投屏+录制")
-        return (d.model or d.serial, d.transport, state)
+        return (d.model or d.serial, d.transport, state, "•••" if d.state == "device" else "")

@@ -7,6 +7,84 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 
+# Pass the edited PNG through stdin. No script files or screenshot files on disk.
+OCR_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$engineType = [Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapDecoder,Windows.Foundation,ContentType=WindowsRuntime]
+$null = [Windows.Graphics.Imaging.SoftwareBitmap,Windows.Foundation,ContentType=WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrResult,Windows.Foundation,ContentType=WindowsRuntime]
+$method = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and $_.GetParameters().Count -eq 1 -and
+    $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation' + [char]96 + '1'
+} | Select-Object -First 1
+function Read-Operation($op, $type) {
+    $task = $method.MakeGenericMethod($type).Invoke($null, @($op))
+    $task.GetAwaiter().GetResult()
+}
+$lang = $engineType::AvailableRecognizerLanguages | Where-Object LanguageTag -like 'LANGUAGE-*' | Select-Object -First 1
+if (!$lang) { $lang = $engineType::AvailableRecognizerLanguages | Where-Object LanguageTag -eq 'LANGUAGE' | Select-Object -First 1 }
+if (!$lang -and 'LANGUAGE' -ne 'auto') { exit 3 }
+$engine = if ($lang) {$engineType::TryCreateFromLanguage($lang)} else {$engineType::TryCreateFromUserProfileLanguages()}
+if (!$engine) { exit 3 }
+$bytes = [Convert]::FromBase64String([Console]::In.ReadToEnd())
+$stream = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream([IO.MemoryStream]::new($bytes))
+$decoder = Read-Operation ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+$bitmap = Read-Operation ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+$result = Read-Operation ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+foreach ($line in $result.Lines) { [Console]::WriteLine($line.Text) }
+"""
+
+
+def recognize(image, language="auto"):
+    import base64
+    import cv2
+    import subprocess
+    if language not in ("auto", "zh-Hans", "en", "ja"):
+        raise ValueError("无效的识别语言")
+    if max(image.shape[:2]) > 4096:
+        scale = 4096/max(image.shape[:2])
+        image = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    png = cv2.imencode(".png", image)[1]
+    exe = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    result = subprocess.run([str(exe), "-NoProfile", "-NonInteractive", "-Command",
+                             OCR_SCRIPT.replace("LANGUAGE", language)],
+                            input=base64.b64encode(png), capture_output=True, timeout=30,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode == 3:
+        raise ValueError("未安装该语言的 Windows OCR 组件，请切换语言")
+    if result.returncode:
+        raise ValueError("Windows 文字识别失败，请检查本机 OCR 组件")
+    return result.stdout.decode("utf8").strip().replace("\r\n", "\n")
+
+
+
+def video_region(first, second):
+    """Suggest a moving rectangle, ignoring small animations and static controls."""
+    import cv2
+    import numpy as np
+    if first.shape != second.shape:
+        return None
+    h, w = first.shape[:2]
+    change = cv2.cvtColor(cv2.absdiff(first, second), cv2.COLOR_BGR2GRAY)
+    mask = (change > 15).astype(np.uint8)
+    kernel = np.ones((max(3, h//35), max(3, w//20)), np.uint8)
+    joined = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    contours, _ = cv2.findContours(joined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    rects = [cv2.boundingRect(c) for c in contours]
+    for x, y, width, height in sorted(rects, key=lambda r:r[2]*r[3], reverse=True):
+        if width < w*.38 or height < h*.10 or width*height < w*h*.08:
+            continue
+        if mask[y:y+height,x:x+width].mean() < .05:
+            continue
+        if width > .87*w:
+            x, width = 0, w
+        return x, y, x+width, y+height
+    return None
+
+
 def decode(data):
     import cv2
     import numpy as np
@@ -111,6 +189,7 @@ class Editor:
         footer.pack(side="bottom", fill="x")
         app.make_button(footer, "另存为", self.save, style="Primary.TButton").pack(side="right")
         app.make_button(footer, "复制图片", self.copy, style="Soft.TButton").pack(side="right", padx=p(8))
+        app.make_button(footer, "文字识别 OCR", self.ocr, style="Soft.TButton").pack(side="right")
         self.status = ttk.Label(footer, text="拖动鼠标编辑，Ctrl+Z 撤销", style="Sub.TLabel")
         self.status.pack(side="left")
         self.canvas = tk.Canvas(win, bg="#e7edf4", highlightthickness=0, cursor="crosshair")
@@ -122,7 +201,7 @@ class Editor:
         for key, fn in [("z", self.undo), ("s", self.save), ("c", self.copy)]:
             win.bind("<Control-" + key + ">", lambda _, f=fn: f())
         win.minsize(bar.winfo_reqwidth(), p(300))
-        app.center_window(win, 760, 700)
+        app.position_device(win, getattr(app, "last_capture_serial", app.option_serial), 760, 700)
         win.update_idletasks()
         win.minsize(bar.winfo_reqwidth(), p(300))
         win.lift()
@@ -197,6 +276,70 @@ class Editor:
                 self.image = apply_edit(self.image, op)
             self.status.configure(text="已撤销")
             self.draw()
+
+    def ocr(self):
+        import queue
+        import threading
+        dialog = self.app.new_dialog(("ocr", id(self)))
+        if dialog is None:
+            return
+        dialog.title("文字识别 · 本机处理")
+        dialog.transient(self.win)
+        body = ttk.Frame(dialog, padding=16)
+        body.pack(fill="both", expand=True)
+        top = ttk.Frame(body)
+        top.pack(fill="x")
+        languages = {"系统默认": "auto", "简体中文": "zh-Hans", "英语": "en", "日语": "ja"}
+        language = ttk.Combobox(top, values=list(languages), width=12, state="readonly")
+        language.current(0)
+        language.pack(side="left")
+        status = ttk.Label(top, style="Sub.TLabel")
+        status.pack(side="left", padx=10)
+        output = tk.Text(body, wrap="word", font=("Microsoft YaHei UI", 11), padx=12, pady=10,
+                         relief="flat", bg="#f3f7fc", undo=True)
+        output.pack(fill="both", expand=True, pady=12)
+        results = queue.SimpleQueue()
+
+        def copy():
+            dialog.clipboard_clear()
+            dialog.clipboard_append(output.get("1.0", "end-1c"))
+            status.configure(text="已复制全部文字")
+
+        def poll():
+            if not dialog.winfo_exists():
+                return
+            if results.empty():
+                dialog.after(80, poll)
+                return
+            text, error = results.get()
+            language.configure(state="readonly")
+            retry.configure(state="normal")
+            if text:
+                output.delete("1.0", "end")
+                output.insert("1.0", text)
+            status.configure(text=error or (f"已识别 {len(text)} 字" if text else "未识别到文字，请裁剪后重试"))
+
+        def start():
+            lang, image = languages[language.get()], self.image.copy()
+            language.configure(state="disabled")
+            retry.configure(state="disabled")
+            status.configure(text="正在本机识别…")
+            def work():
+                try:
+                    results.put((recognize(image, lang), ""))
+                except ValueError as exc:
+                    results.put(("", str(exc)))
+                except Exception:
+                    results.put(("", "识别失败，请检查系统组件后重试"))
+            threading.Thread(target=work, daemon=True).start()
+            poll()
+
+        retry = self.app.make_button(body, "重新识别", start)
+        retry.pack(side="left")
+        self.app.make_button(body, "复制全部", copy, style="Primary.TButton").pack(side="right")
+        language.bind("<<ComboboxSelected>>", lambda _: start())
+        self.app.position_device(dialog, None, 540, 450, owner=self.win)
+        start()
 
     def copy(self):
         self.status.configure(text="已复制到剪贴板" if put_clipboard(self.win, dib(self.image)) else "剪贴板忙，请重试")

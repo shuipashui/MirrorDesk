@@ -332,6 +332,6 @@ def picker(app):
     query.trace_add("write", show)
     tree.bind("<Double-1>", lambda e: start() if tree.identify_row(e.y) else None)
     win.bind("<Return>", start)
-    app.center_window(win, 610, 493)
+    app.position_device(win, serial, 610, 493)
     entry.focus_set()
     reload_apps()

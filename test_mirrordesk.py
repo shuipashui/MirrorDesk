@@ -6,6 +6,7 @@ import tempfile
 import tkinter as tk
 
 import app
+import phone_camera
 import sidebar
 import projection_keys
 import web_view
@@ -198,7 +199,7 @@ class DesktopTests(unittest.TestCase):
             bar.press(2, event)
             bar.release(2, event)
             bar.release(2, event)
-            action.assert_called_once_with(2, edit=False)
+            action.assert_called_once_with(2, secondary=False)
 
     def test_uninstall_uses_current_user_and_confirmation(self):
         w = self.ui
@@ -395,12 +396,12 @@ class DesktopTests(unittest.TestCase):
             colors = {icon.get(x, y) for x in range(icon.width()) for y in range(icon.height())}
             self.assertGreater(len(colors), 12)
 
-    def test_screenshot_captures_before_prompting(self):
+    def test_screenshot_opens_editor_with_device_name(self):
         w = self.ui
         png = b"\x89PNG\r\n\x1a\nIEND\xaeB\x60\x82"
         with patch.object(app.filedialog, "asksaveasfilename", return_value="") as save, \
                 patch.object(app.subprocess, "run", return_value=Mock(returncode=0, stdout=png)) as run, \
-                patch.object(app.shot_editor, "decode", return_value=Mock()), \
+                patch.object(w, "edit_last_screenshot") as edit, patch.object(app.shot_editor, "decode", return_value=Mock()), \
                 patch.object(app.shot_editor, "dib", return_value=b"DIB"), \
                 patch.object(app.shot_editor, "put_clipboard", return_value=True) as copy, \
                 patch.object(app.threading, "Thread", side_effect=lambda target, **kw: Mock(start=target)):
@@ -412,8 +413,10 @@ class DesktopTests(unittest.TestCase):
                 save.assert_not_called()
                 w.update()
                 copy.assert_called_with(w.winfo_id(), b"DIB")
-                self.assertIsNot(save.call_args.kwargs["parent"], w)
-                self.assertRegex(save.call_args.kwargs["initialfile"], "^" + prefix + r"_\d{8}_\d{6}\.png$")
+                save.assert_not_called()
+                edit.assert_called_once()
+                edit.reset_mock()
+                self.assertRegex(w.last_capture[0], "^" + prefix + r"_\d{8}_\d{6}\.png$")
                 save.reset_mock()
                 self.assertFalse(w.screenshot_jobs)
 
@@ -597,6 +600,43 @@ class DesktopTests(unittest.TestCase):
         finally:
             w.preset.set(original)
 
+    def test_shortcut_capture_conflict_clear_and_reset(self):
+        w = self.ui
+        saved = w.config_data["shortcuts"]
+        state = w.state()
+        w.deiconify()
+        w.open_shortcut_settings()
+        d = w.dialogs["shortcuts"]
+        try:
+            w.update()
+            items = d.winfo_children()[0].winfo_children()
+            entries = [item for item in items if item.winfo_class() == "TEntry"]
+            save = next(item for item in items if item.winfo_class() == "TButton" and item.cget("text") == "保存")
+            reset = next(item for item in items if item.winfo_class() == "TButton" and item.cget("text") == "恢复默认")
+            reset.invoke()
+            entry = entries[list(app.SHORTCUTS).index("back")]
+            entry.focus_force()
+            w.update()
+            entry.event_generate("<F4>")
+            self.assertEqual(entry.get(), "未设置")
+            entry.event_generate("<Control-r>")
+            self.assertEqual(entry.get(), "Ctrl+R")
+            save.invoke()
+            self.assertTrue(d.winfo_exists())
+            entry.event_generate("<BackSpace>")
+            self.assertEqual(entry.get(), "未设置")
+            entry.event_generate("<Control-Shift-G>")
+            with patch.object(w, "save_config"):
+                save.invoke()
+            self.assertIn(("back", 6, 71), w.projection_keys.bindings)
+            self.assertEqual(app.shortcut_code("<Control-Shift-s>"), (6, 83))
+        finally:
+            if d.winfo_exists():
+                d.destroy()
+            w.config_data["shortcuts"] = saved
+            w.configure_shortcuts(silent=True)
+            w.state(state)
+
     def test_phone_keys_use_video_and_fall_back_to_adb(self):
         w = self.ui
         w.show_devices([self.phone], 0)
@@ -710,6 +750,244 @@ class DesktopTests(unittest.TestCase):
                     self.assertIn("/sdcard/Download/" + Path(path).name, verify[-1])
                 after.call_args.args[1]()
                 self.assertNotIn("file_transfer", w.busy)
+
+    def test_camera_dialog_requires_explicit_start_and_driver(self):
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        with patch.object(phone_camera, "has_driver", return_value=False), \
+             patch.object(phone_camera, "Session") as session:
+            phone_camera.open_camera(w)
+            dialog = w.dialogs["摄像头投屏"]
+            try:
+                controls = dialog.winfo_children()[0].winfo_children()
+                controls += [child for widget in controls for child in widget.winfo_children()]
+                start = next(x for x in controls if x.winfo_class() == "TButton" and x.cget("text") == "开始预览")
+                session.assert_not_called()
+                check = next(x for x in controls if x.winfo_class() == "TCheckbutton" and "OBS" in x.cget("text"))
+                check.invoke()
+                start.invoke()
+                session.assert_not_called()
+                check.invoke()
+                session.return_value.events.empty.return_value = True
+                session.return_value.thumbnail = None
+                start.invoke()
+                session.assert_called_once_with(w, self.phone.serial, "back", "1280x720", False, None, False)
+                session.return_value.thread.start.assert_called_once()
+            finally:
+                dialog.destroy()
+                w.camera_session = None
+            session.return_value.cancel.assert_called_once()
+
+    def test_mini_placement_and_memory(self):
+        work = (-1600, 0, 0, 900)
+        for corner in web_view.CORNERS[1:]:
+            options = dict(width=250, corner=corner)
+            x, y, w, h = web_view.mini_bounds(work, .5, options)
+            self.assertEqual((w,h), (250,508))
+            self.assertEqual(x, -1590 if "左" in corner else -260)
+            self.assertEqual(y, 10 if "上" in corner else 382)
+            self.assertGreater(web_view.mini_bounds(work, .5, options, True)[2], w)
+        options = dict(width=360, corner="自由", x=-900, y=120, passthrough=True)
+        config = Mock(config_data={"mini_windows":{"abc":options}})
+        saved = web_view.mini_options(config,"abc")
+        self.assertFalse(saved["passthrough"])
+        self.assertEqual(web_view.mini_bounds(work, 2, saved), (-900,120,360,188))
+
+    def test_video_region_ignores_static_ui(self):
+        import numpy as np
+        first = np.zeros((800, 400, 3), dtype=np.uint8)
+        second = first.copy()
+        second[20:30, 20:40] = 255
+        self.assertIsNone(app.shot_editor.video_region(first, second))
+        second[120:345, :] = 160
+        x,y,r,b = app.shot_editor.video_region(first, second)
+        self.assertEqual((x,r), (0,400))
+        self.assertLessEqual(abs(y-120)+abs(b-345), 2)
+
+    def test_mini_settings_and_session(self):
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        w.mini_settings()
+        win = w.dialogs["迷你悬浮窗 · " + self.phone.serial]
+        win.destroy()
+        proc = Mock()
+        proc.poll.return_value = None
+        with patch.dict(w.processes,{self.phone.serial:proc}), patch.object(app.mirror_window,"EmbeddedVideo") as video, \
+             patch.object(app.mirror_window,"window_bounds",return_value=((0,0,360,720),(0,0,1600,900))):
+            video.return_value.ratio = .5
+            page = web_view.MiniView(w, proc, 123, Mock())
+            try:
+                w.update()
+                self.assertTrue(page.window.overrideredirect())
+                self.assertTrue(page.slot.winfo_ismapped())
+                video.return_value.mount.assert_called_once_with(page.slot)
+            finally:
+                page.destroy()
+            video.return_value.detach.assert_called_once()
+
+    def test_region_projection_only(self):
+        w = self.ui
+        self.assertIsNone(w.crop_bounds([0, 0, 20, 20], 100, 200, 0))
+        self.assertEqual(w.crop_bounds([300, 200, 100, 60], 600, 400, 1), "140:200:200:100")
+        with patch.dict(w.crops, {self.phone.serial: "200:400:0:0"}):
+            self.assertIn("200:400:0:0", w.build_command(self.phone))
+            self.assertNotIn("--crop", w.build_command(self.wifi))
+            self.assertNotIn("--crop", w.build_command(self.phone, RecordingSettings("a.mp4","mp4",30,False)))
+
+    def test_home_mouse_press_avoids_focus_ring(self):
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        w.update()
+        button = w.quick_buttons[4][0]
+        with patch.object(w, "send_keyevent") as send:
+            button.focus_force()
+            w.update()
+            self.assertTrue(button.instate(["focus"]))
+            button.event_generate("<ButtonPress-1>", x=8, y=8)
+            w.update()
+            self.assertTrue(button.instate(["pressed", "!focus"]))
+            button.event_generate("<ButtonRelease-1>", x=8, y=8)
+            w.update()
+            send.assert_called_once_with(4)
+            w.focus_force()
+            w.event_generate("<Tab>")
+            w.update()
+            self.assertIsNot(w.focus_get(), w)
+
+    @unittest.skipUnless(os.name == "nt", "Windows video placement")
+    def test_crop_opens_next_to_video_without_launcher(self):
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        state = w.state()
+        proc = Mock()
+        proc.poll.return_value = None
+        with patch.dict(w.processes, {self.phone.serial: proc}), patch.object(app.threading, "Thread"), \
+             patch.object(app.mirror_window, "find_window", return_value=42), \
+             patch.object(app.mirror_window, "window_bounds", return_value=((50, 60, 350, 660), (0, 0, 1600, 900))), \
+             patch.object(app.mirror_window, "dialog_area", return_value=(0, 0, 1600, 900, 16, 48)):
+            w.withdraw()
+            try:
+                w.open_crop()
+                w.update()
+                win = w.dialogs["局部投屏 · " + self.phone.serial]
+                self.assertTrue(win.winfo_viewable())
+                self.assertGreater(win.winfo_rootx(), 350)
+                self.assertFalse(win.transient())
+                win.withdraw()
+                w.open_crop()
+                w.update()
+                self.assertTrue(win.winfo_viewable())
+                self.assertEqual(w.state(), "withdrawn")
+            finally:
+                w.dialogs["局部投屏 · " + self.phone.serial].destroy()
+                w.state(state)
+
+    @unittest.skipUnless(os.name == "nt", "Windows device dialogs")
+    def test_device_tools_reopen_independently_of_main(self):
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        state = w.state()
+        proc = Mock()
+        proc.poll.return_value = None
+        with patch.dict(w.processes, {self.phone.serial: proc}), \
+             patch.object(app.mirror_window, "find_window", return_value=42), \
+             patch.object(app.mirror_window, "_shortcut", return_value=True), \
+             patch.object(app.mirror_window, "window_bounds", return_value=((50, 60, 350, 660), (0, 0, 1600, 900))), \
+             patch.object(app.mirror_window, "dialog_area", return_value=(0, 0, 1600, 900, 16, 48)):
+            w.withdraw()
+            try:
+                for show, title in ((w.mini_settings, "迷你悬浮窗 · " + self.phone.serial),
+                                    (w.open_performance, "性能监测 · " + self.phone.serial),
+                                    (lambda: phone_camera.open_camera(w), "摄像头投屏")):
+                    show()
+                    w.update()
+                    dialog = w.dialogs[title]
+                    self.assertFalse(dialog.transient())
+                    self.assertTrue(dialog.winfo_viewable())
+                    self.assertGreater(dialog.winfo_rootx(), 350)
+                    dialog.withdraw()
+                    show()
+                    w.update()
+                    self.assertTrue(dialog.winfo_viewable())
+                    self.assertEqual(w.state(), "withdrawn")
+                    dialog.destroy()
+            finally:
+                w.state(state)
+
+    def test_dialogs_fit_above_taskbar(self):
+        import cv2
+        import numpy as np
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        png = cv2.imencode(".png", np.zeros((1920, 900, 3), dtype=np.uint8))[1].tobytes()
+        with patch.object(app.mirror_window, "dialog_area", return_value=(0, 0, 1366, 710, 16, 48)), \
+             patch.object(w, "winfo_rooty", return_value=450):
+            w.open_performance()
+            perf = w.dialogs["性能监测 · " + self.phone.serial]
+            try:
+                w.update()
+                self.assertGreaterEqual(perf.winfo_height(), perf.winfo_reqheight())
+                self.assertLessEqual(perf.winfo_rooty()+perf.winfo_height(), 710)
+            finally:
+                perf.destroy()
+            with patch.object(app.CommandRunner, "run", return_value=(0, "SurfaceOrientation: 0")), \
+                 patch.object(app.subprocess, "run", return_value=Mock(stdout=png)), \
+                 patch.object(app.threading, "Thread", side_effect=lambda target, **kw: Mock(start=target)):
+                w.open_crop()
+            crop = w.dialogs["局部投屏 · " + self.phone.serial]
+            try:
+                w.update()
+                self.assertGreaterEqual(crop.winfo_height(), crop.winfo_reqheight())
+                self.assertLessEqual(crop.winfo_rooty()+crop.winfo_height(), 710)
+            finally:
+                crop.destroy()
+            win = tk.Toplevel(w)
+            try:
+                editor = app.shot_editor.Editor(w, win, "test.png", png)
+                w.update()
+                self.assertTrue(editor.status.winfo_ismapped())
+                self.assertLessEqual(win.winfo_rooty()+win.winfo_height(), 710)
+            finally:
+                win.destroy()
+
+    def test_monitor_starts_without_polling(self):
+        w = self.ui
+        w.show_devices([self.phone], 0)
+        proc = Mock()
+        proc.poll.return_value = None
+        with patch.dict(w.processes, {self.phone.serial: proc}), patch.object(app.mirror_window, "find_window", return_value=1), \
+             patch.object(app.mirror_window, "_shortcut", return_value=True) as shortcut, patch.object(app.CommandRunner, "run") as adb:
+            w.open_performance()
+            w.dialogs["性能监测 · " + self.phone.serial].destroy()
+            self.assertEqual(shortcut.call_count, 2)
+            adb.assert_not_called()
+
+    def test_picture_transfer_does_not_replace_existing(self):
+        runner = Mock()
+        runner.run.return_value = (0, "")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "图片 1.png"
+            path.write_bytes(b"abc")
+            self.ui.push_file(runner, "abc", path, pictures=True)
+            check = runner.run.call_args.args[0][-1]
+            self.assertIn("/sdcard/Pictures/", check)
+            self.assertIn("mv -n", check)
+            self.assertIn("MEDIA_SCANNER_SCAN_FILE", check)
+
+    def test_device_extensions_target_clicked_row(self):
+        w = self.ui
+        w.show_devices([self.phone, self.wifi], 0)
+        w.update()
+        with patch.object(tk.Menu, "tk_popup"), patch.object(phone_camera, "open_camera") as camera:
+            w.device_menu(self.wifi.serial)
+            self.assertEqual(w._device_menu.entrycget(2, "label").strip(), "摄像头投屏")
+            w.tree.selection_set(self.phone.serial)
+            w._device_menu.invoke(2)
+            camera.assert_called_once_with(w)
+            self.assertEqual(w.selected_device_silent().serial, self.wifi.serial)
+            w.show_devices([self.phone], 0)
+            w._device_menu.invoke(2)
+            camera.assert_called_once()
 
     def test_toolbox_tracks_selection_and_availability(self):
         w = self.ui
@@ -891,6 +1169,20 @@ class DesktopTests(unittest.TestCase):
             w.deiconify()
             w.keyboard_window.destroy()
 
+    def test_restore_raises_without_permanent_topmost(self):
+        mw = app.mirror_window
+        with patch.object(mw, "user", create=True) as user:
+            user.GetWindowLongW.return_value = 0
+            user.IsIconic.return_value = False
+            user.GetForegroundWindow.return_value = 99
+            mw.raise_restored_video(42)
+            user.SetForegroundWindow.assert_called_once_with(42)
+            self.assertEqual([c.args[1] for c in user.SetWindowPos.call_args_list], [0, -1, -2])
+            user.SetWindowPos.reset_mock()
+            user.GetWindowLongW.return_value = 8
+            mw.raise_restored_video(42)
+            self.assertEqual([c.args[1] for c in user.SetWindowPos.call_args_list], [0])
+
     def test_f4_settings_and_session_scope(self):
         w = self.ui
         keys = w.projection_keys
@@ -925,6 +1217,90 @@ class DesktopTests(unittest.TestCase):
                 w.f4_enabled.set(True)
                 keys.configure()
 
+    def test_web_restore_left_portrait_before_mount(self):
+        w = self.ui
+        bounds = ((0, 0, 360, 720), (0, 0, 1920, 1080))
+        with patch.object(app.mirror_window, "EmbeddedVideo") as embedded, \
+             patch.object(app.mirror_window, "window_bounds", return_value=bounds), \
+             patch.dict(w.config_data, web_side="left", web_background="#000000", web_split=None):
+            embedded.return_value.ratio = 882 / 1920
+            page = web_view.WebView(w, Mock(), 123, Mock())
+            try:
+                self.assertEqual(page.side, "left")
+                self.assertEqual(page.window.state(), "zoomed")
+                self.assertTrue(page.slot.winfo_ismapped())
+                self.assertGreater(page.slot.winfo_width(), 20)
+                html = page.page.html
+                if html.winfo_width() >= html.winfo_height():
+                    self.assertGreaterEqual(page.slot.winfo_height(), html.winfo_height() - w.px(6))
+                self.assertLessEqual(page.slot.winfo_rooty() + page.slot.winfo_height(),
+                                     html.winfo_rooty() + html.winfo_height())
+                embedded.return_value.mount.assert_called_once_with(page.slot)
+            finally:
+                page.destroy()
+
+    def test_web_color_split_and_both_margins(self):
+        w = self.ui
+        bounds = ((0, 0, 360, 720), (0, 0, 1920, 1200))
+        with patch.object(app.mirror_window, "EmbeddedVideo") as embedded, \
+             patch.object(app.mirror_window, "window_bounds", return_value=bounds), \
+             patch.dict(w.config_data, web_side="right", web_split=.45), patch.object(w, "save_config"):
+            video = embedded.return_value
+            video.ratio = .48
+            page = web_view.WebView(w, Mock(), 123, Mock())
+            try:
+                video.pixels.return_value = [(0, 0, 0), (242, 242, 242), (242, 242, 242)]
+                page.auto_color()
+                self.assertEqual(page.background, "#f2f2f2")
+                page.pick_color()
+                w.update()
+                page.picker.event_generate("<Escape>")
+                w.update()
+                self.assertIsNone(page.picker)
+                self.assertEqual(video.pixels.call_count, 1)
+                old = page.pane.winfo_width()
+                for event, x in [("<ButtonPress-1>", 3), ("<B1-Motion>", 80), ("<ButtonRelease-1>", 80)]:
+                    page.divider.event_generate(event, x=x, y=20)
+                w.update()
+                self.assertLess(page.pane.winfo_width(), old)
+                self.assertEqual(w.config_data["web_split"], page.split)
+                video.pointer.assert_not_called()
+                video.process.poll.return_value = None
+                with patch.dict(w.processes, {"phone": video.process}), patch.object(
+                        w, "scroll_command", return_value="Physical size: 1080x2400") as adb:
+                    page.scroll_pending = -120
+                    page.send_scroll("phone", video.process)
+                    adb.assert_called_with("phone", "input", "swipe", 540, 1416, 540, 984, 165)
+                    page.scroll_pending = 120
+                    page.send_scroll("phone", video.process)
+                    adb.assert_called_with("phone", "input", "swipe", 540, 984, 540, 1416, 165)
+                page.scroll_phone = Mock()
+                for side in ("left", "right"):
+                    page.set_side(side)
+                    w.update()
+                    x, y, width, height = page.screen_rect()
+                    for widget in (page.page.html, page.pane):
+                        video.pointer.reset_mock()
+                        use_left = (widget == page.pane) == (side == "left")
+                        px = 3 if use_left else widget.winfo_width()-3
+                        for event, py in [("<ButtonPress-1>", 120), ("<B1-Motion>", 70),
+                                          ("<ButtonRelease-1>", 70), ("<MouseWheel>", 100),
+                                          ("<ButtonPress-2>", 100), ("<ButtonPress-3>", 100)]:
+                            widget.event_generate(event, x=px, y=py, **({"delta": 120} if "Wheel" in event else {}))
+                        w.update()
+                        calls = video.pointer.call_args_list
+                        page.scroll_phone.assert_called_once_with(120)
+                        page.scroll_phone.reset_mock()
+                        self.assertEqual([c.args[0] for c in calls], ["middle", "middle_up", "back", "back_up"])
+                        for c in calls:
+                            self.assertTrue(x <= c.args[1] < x+width and y <= c.args[2] < y+height)
+                        self.assertFalse(page.page.get_selection())
+                page.reset_split(None)
+                self.assertNotIn("web_split", w.config_data)
+                video.mount.assert_called_once_with(page.slot)
+            finally:
+                page.destroy()
+
     def test_offline_page_keeps_video_inside_html(self):
         w = self.ui
         with patch.object(app.mirror_window, "EmbeddedVideo") as embedded, \
@@ -933,12 +1309,33 @@ class DesktopTests(unittest.TestCase):
             page = web_view.WebView(w, Mock(), 123, Mock())
             try:
                 embedded.return_value.mount.assert_called_once_with(page.slot)
-                self.assertEqual(len(page.toolbar_buttons), 12)
+                self.assertEqual(len(page.toolbar_buttons), 13)
+                self.assertNotIn("full", [btn.symbol for btn in page.toolbar_buttons])
                 with patch.object(w, "save_config") as save:
                     page.set_color("#181a1e")
                     self.assertEqual(page.slot.cget("bg"), "#181a1e")
                     self.assertEqual(w.config_data["web_background"], "#181a1e")
                     save.assert_called_once()
+                    next(b for b in page.colors if b.cget("bg") == "#000000").invoke()
+                    self.assertEqual(w.config_data["web_background"], "#000000")
+                    self.assertEqual(page.window.state(), "zoomed")
+                    page.window.state("normal")
+                    page.window.geometry(f"{w.px(740)}x{w.px(520)}")
+                    w.update()
+                    self.assertEqual(page.window.state(), "normal")
+                    self.assertFalse(page.compact_header)
+                    for side in ("left", "right", "left", "right"):
+                        page.side_buttons[side].invoke()
+                        w.update()
+                        self.assertEqual(w.config_data["web_side"], side)
+                        self.assertEqual(page.bar.pack_info()["side"], side)
+                        self.assertEqual(page.slot.cget("bg"), "#000000")
+                        self.assertTrue(page.slot.winfo_ismapped())
+                        self.assertIs(page.page.document.getElementById("preview").widget, page.pane)
+                        center = page.slot.winfo_rootx() + page.slot.winfo_width()/2
+                        middle = page.window.winfo_rootx() + page.window.winfo_width()/2
+                        self.assertEqual(center < middle, side == "left")
+                    embedded.return_value.mount.assert_called_once_with(page.slot)
                     page.set_color("#ffffff")
                 self.assertTrue(all(b.winfo_ismapped() for b in page.toolbar_buttons))
                 page.toggle_fit()
@@ -948,7 +1345,7 @@ class DesktopTests(unittest.TestCase):
                 for index in range(len(web_view.ARTICLES)):
                     page.select(index)
                     w.update()
-                    self.assertEqual(page.page.document.getElementById("preview").widget, page.slot)
+                    self.assertEqual(page.page.document.getElementById("preview").widget, page.pane)
                     self.assertGreater(page.slot.winfo_height(), 150)
                     self.assertTrue(page.slot.winfo_ismapped())
             finally:
@@ -988,7 +1385,7 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(sidebar.placement((-700, 0, -300, 100), (-1000, 0, 0, 800), 40, 350, 5), (-295, 0))
 
     @unittest.skipUnless(os.name == "nt", "Windows foreground window")
-    def test_sidebar_hidden_for_main_window_and_toolbox(self):
+    def test_sidebar_visible_for_main_window_but_hidden_for_toolbox(self):
         mw = app.mirror_window
         w = self.ui
         video = tk.Toplevel(w)
@@ -1004,16 +1401,17 @@ class DesktopTests(unittest.TestCase):
             with patch.object(mw.user, "GetForegroundWindow", return_value=hwnd) as foreground:
                 rect, _ = mw.sidebar_bounds(p)
                 self.assertGreater(rect[2], rect[0])
-                for other in (w, w.utilities_window):
-                    foreground.return_value = mw.user.GetAncestor(other.winfo_id(), 2)
-                    self.assertIsNone(mw.sidebar_bounds(p))
+                foreground.return_value = mw.user.GetAncestor(w.winfo_id(), 2)
+                self.assertIsNotNone(mw.sidebar_bounds(p, main=w))
+                foreground.return_value = mw.user.GetAncestor(w.utilities_window.winfo_id(), 2)
+                self.assertIsNone(mw.sidebar_bounds(p, main=w))
                 keyboard = tk.Toplevel(w)
                 try:
                     w.update()
                     foreground.return_value = mw.user.GetAncestor(keyboard.winfo_id(), 2)
                     self.assertIsNotNone(mw.sidebar_bounds(p, keyboard))
                     foreground.return_value = mw.user.GetAncestor(w.winfo_id(), 2)
-                    self.assertIsNone(mw.sidebar_bounds(p, keyboard))
+                    self.assertIsNotNone(mw.sidebar_bounds(p, keyboard, main=w))
                 finally:
                     keyboard.destroy()
                 foreground.return_value = hwnd
@@ -1035,6 +1433,17 @@ class DesktopTests(unittest.TestCase):
             user.IsWindowVisible.return_value = True
             user.GetWindowLongW.return_value = 8
             user.GetForegroundWindow.return_value = 40
+            # Main window in front: keep the bar directly behind its video.
+            user.GetWindowLongW.return_value = 0
+            mw.stack_sidebar(bar, proc, keyboard)
+            self.assertEqual(user.SetWindowPos.call_args.args[:2], (20, 10))
+            user.SetWindowPos.reset_mock()
+            user.GetWindow.return_value = 10
+            mw.stack_sidebar(bar, proc, keyboard)
+            user.SetWindowPos.assert_not_called()
+            user.SetWindowPos.reset_mock()
+            user.GetWindowLongW.return_value = 8
+            user.GetForegroundWindow.return_value = 50
             mw.stack_sidebar(bar, proc, keyboard)
             self.assertEqual(user.SetWindowPos.call_args_list[0].args[:2], (20, -2))
             self.assertEqual(user.SetWindowPos.call_args.args[:2], (20, 10))
@@ -1088,6 +1497,12 @@ class DesktopTests(unittest.TestCase):
                     self.assertEqual(float(win.attributes("-alpha")), 1)
                     self.assertIn("键盘输入", bar.buttons[3].cget("text"))
                     self.assertLess(win.winfo_width(), w.px(105))
+                    self.assertFalse(bar.buttons[-1].winfo_ismapped())
+                    p.active_crop = "400:800:0:0"
+                    bar.position(*bounds)
+                    w.update_idletasks()
+                    self.assertEqual(bar.buttons[-1].cget("text"), "恢复完整界面")
+                    self.assertTrue(bar.buttons[-1].winfo_ismapped())
                     for btn in bar.buttons:
                         self.assertLessEqual(btn.winfo_reqwidth(), win.winfo_width())
                         self.assertNotIn("  ", btn.cget("text"))

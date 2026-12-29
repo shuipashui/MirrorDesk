@@ -1,6 +1,5 @@
 """One-use Android wireless debugging QR pairing on the local network."""
 import ipaddress
-import os
 import re
 import secrets
 import subprocess

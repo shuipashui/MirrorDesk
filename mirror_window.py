@@ -25,6 +25,12 @@ if os.name == "nt":
         _fields_ = [("size", wt.DWORD), ("screen", wt.RECT), ("work", wt.RECT), ("flags", wt.DWORD)]
 
     user = ct.WinDLL("user32", use_last_error=True)
+    gdi = ct.WinDLL("gdi32")
+    user.GetDC.argtypes = [wt.HWND]
+    user.GetDC.restype = wt.HDC
+    user.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
+    gdi.GetPixel.argtypes = [wt.HDC, ct.c_int, ct.c_int]
+    gdi.GetPixel.restype = wt.DWORD
     dwm = ct.WinDLL("dwmapi")
     dwm.DwmGetWindowAttribute.argtypes = [wt.HWND, wt.DWORD, ct.c_void_p, wt.DWORD]
     user.GetAncestor.argtypes = [wt.HWND, wt.UINT]
@@ -138,7 +144,8 @@ def stack_sidebar(widget, process, keyboard=None):
     front = user.GetForegroundWindow()
     keys = (user.GetAncestor(keyboard.winfo_id(), 2)
             if keyboard and keyboard.winfo_exists() and keyboard.winfo_ismapped() else None)
-    active = front == video or front == bar or (keys and front == keys)
+    # The main window keeps the bar mapped, but never promotes it above the video.
+    active = front == video or front == bar or (keys is not None and front == keys)
     if not user.IsWindowVisible(bar) or user.IsIconic(bar):
         user.ShowWindow(bar, 4)  # SW_SHOWNOACTIVATE
     follow_foreground(bar, video, active)
@@ -146,13 +153,14 @@ def stack_sidebar(widget, process, keyboard=None):
         user.SetWindowPos(bar, video, 0, 0, 0, 0, 0x13)
 
 
-def sidebar_bounds(process, keyboard=None, bar=None):
+def sidebar_bounds(process, keyboard=None, bar=None, main=None):
     hwnd = find_window(process)
     if not hwnd or user.IsIconic(hwnd) or embedded(hwnd):
         return None
     front = user.GetForegroundWindow()
     own_bar = user.GetAncestor(bar.winfo_id(), 2) if bar and bar.winfo_exists() else None
-    if front != hwnd and front != own_bar:
+    owner = user.GetAncestor(main.winfo_id(), 2) if main else None
+    if front not in (hwnd, own_bar, owner):
         pid = wt.DWORD()
         user.GetWindowThreadProcessId(front, ct.byref(pid))
         if pid.value == os.getpid() and not (keyboard and keyboard.winfo_exists() and keyboard.winfo_ismapped()
@@ -172,6 +180,26 @@ def composing(editor):
         return imm.ImmGetCompositionStringW(context, 8, None, 0) > 0  # GCS_COMPSTR
     finally:
         imm.ImmReleaseContext(hwnd, context)
+
+
+def dialog_area(owner, dialog, anchor=None):
+    """Usable monitor bounds and actual non-client dimensions in Tk pixels."""
+    fallback = (0, 0, owner.winfo_screenwidth(), owner.winfo_screenheight(), 16, 48)
+    if os.name != "nt":
+        return fallback
+    monitor = user.MonitorFromWindow(anchor or user.GetAncestor(owner.winfo_id(), 2), 2)
+    info = MonitorInfo()
+    info.size = ct.sizeof(info)
+    if not user.GetMonitorInfoW(monitor, ct.byref(info)):
+        return fallback
+    hwnd = user.GetAncestor(dialog.winfo_id(), 2)
+    outer, inner = wt.RECT(), wt.RECT()
+    fw, fh = fallback[-2:]
+    if user.GetWindowRect(hwnd, ct.byref(outer)) and user.GetClientRect(hwnd, ct.byref(inner)):
+        fw = max(0, outer.right - outer.left - inner.right)
+        fh = max(0, outer.bottom - outer.top - inner.bottom)
+    r = info.work
+    return r.left, r.top, r.right, r.bottom, fw, fh
 
 
 def window_bounds(hwnd):
@@ -242,6 +270,16 @@ def bring_forward(hwnd):
         user.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x03)
 
 
+def raise_restored_video(hwnd):
+    """Raise a replacement SDL window without leaving it always on top."""
+    pinned = user.GetWindowLongW(hwnd, -20) & 8
+    bring_forward(hwnd)
+    if not pinned and user.GetForegroundWindow() != hwnd:
+        # Windows may deny foreground activation after the old process exits.
+        if user.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x13):
+            user.SetWindowPos(hwnd, -2, 0, 0, 0, 0, 0x13)
+
+
 def paste(process):
     hwnd = find_window(process)
     return bool(hwnd and _shortcut(hwnd, [0x12, 0x56]))  # scrcpy MOD+V
@@ -292,7 +330,7 @@ def embedded(hwnd):
 
 
 class EmbeddedVideo:
-    """Host the original SDL window without copying frames or forwarding input."""
+    """Host the original SDL window. Side gestures target only this child."""
     def __init__(self, process, hwnd):
         self.process, self.hwnd = process, hwnd
         self.style = user.GetWindowLongW(hwnd, -16)
@@ -327,6 +365,46 @@ class EmbeddedVideo:
                 return user.SetWindowPos(self.hwnd, 0, -2, -offset, width, height, 0x70)
             return user.SetWindowPos(self.hwnd, 0, 0, 0, w, h, 0x70)
         return False
+
+    def attached(self):
+        return (self.parent and find_window(self.process) == self.hwnd
+                and user.GetParent(self.hwnd) == self.parent)
+
+    def pixels(self, points):
+        """Read only visible video pixels, excluding other windows and chrome."""
+        if not self.attached():
+            return []
+        dc = user.GetDC(None)
+        if not dc:
+            return []
+        colors = []
+        try:
+            for x, y in points:
+                if user.WindowFromPoint(wt.POINT(x, y)) != self.hwnd:
+                    continue
+                rgb = gdi.GetPixel(dc, x, y)
+                if rgb != 0xffffffff:
+                    colors.append((rgb & 255, (rgb >> 8) & 255, (rgb >> 16) & 255))
+        finally:
+            user.ReleaseDC(None, dc)
+        return colors
+
+    def pointer(self, action, x, y, delta=0):
+        """Translate screen points into the actual, possibly trimmed SDL client."""
+        if not self.attached():
+            return False
+        pt = wt.POINT(x, y)
+        if not user.ScreenToClient(self.hwnd, ct.byref(pt)):
+            return False
+        pos = (pt.x & 65535) | ((pt.y & 65535) << 16)
+        # SDL uses the latest motion position for button and wheel events.
+        user.PostMessageW(self.hwnd, 0x200, 0, pos)
+        if action == "wheel":
+            return user.PostMessageW(self.hwnd, 0x20A, (delta & 65535) << 16,
+                                     (x & 65535) | ((y & 65535) << 16))
+        message, flags = {"middle": (0x207, 16), "middle_up": (0x208, 0),
+                          "back": (0x204, 2), "back_up": (0x205, 0)}[action]
+        return user.PostMessageW(self.hwnd, message, flags, pos)
 
     def detach(self):
         if not self.parent:

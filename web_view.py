@@ -3,6 +3,8 @@ import tkinter as tk
 from tkinter import ttk, colorchooser
 import re
 import time
+import threading
+from collections import Counter
 
 import mirror_window as mw
 from symbols import icon
@@ -10,7 +12,7 @@ from symbols import icon
 
 ARTICLES = [
     ("响应式布局", "让内容适应不同的屏幕",
-     "一套界面需要同时适应宽屏、窄屏和不同的阅读距离。调整窗口宽度，观察右侧示例的显示效果。",
+     "一套界面需要同时适应宽屏、窄屏和不同的阅读距离。调整窗口宽度，观察示例的显示效果。",
      [("先确定内容的顺序", "先排好标题、摘要和主要操作，再决定如何分栏。空间不够时，保留阅读顺序比压缩文字更重要。"),
       ("按内容选择断点", "拖动窗口边缘，找到段落变窄、按钮换行的位置。将这些位置作为布局切换的参考。"),
       ("预览与检查", "在预览区域滚动和点击，检查文字、间距以及控件的可达性。")]),
@@ -25,6 +27,25 @@ ARTICLES = [
       ("保留段间距", "让相邻段落之间的间距大于同一段落内的行距，帮助读者识别内容分组。"),
       ("检查对比度", "在不同亮度和缩放比例下阅读正文，检查小字号文字和浅色背景的搭配。")]),
 ]
+
+
+def dominant_color(samples):
+    if not samples:
+        return None
+    # Group near-identical colors introduced by video compression.
+    buckets = [tuple(v // 12 for v in rgb) for rgb in samples]
+    winner = Counter(buckets).most_common(1)[0][0]
+    group = [rgb for rgb, key in zip(samples, buckets) if key == winner]
+    return "#%02x%02x%02x" % tuple(sorted(c)[len(group)//2] for c in zip(*group))
+
+
+def mapped_point(area, video, x, y):
+    left, top, right, bottom = area
+    vx, vy, width, height = video
+    clamp = lambda n: max(0., min(1., n))
+    fx = clamp((x-left) / max(1, right-left-1))
+    fy = clamp((y-top) / max(1, bottom-top-1))
+    return vx + round(fx*(width-1)), vy + round(fy*(height-1))
 
 
 class WebView:
@@ -43,12 +64,24 @@ class WebView:
         self.toolbar_buttons = []
         self.background = "#ffffff"
         self.tab_color = "#e7ecf4"
+        self.side = "right"
+        self.side_buttons = {}
+        split = app.config_data.get("web_split")
+        self.split = split if isinstance(split, (float, int)) and .18 <= split <= .72 else None
+        self.picker = self.drag_start = None
+        self.scroll_lock = threading.Lock()
+        self.scroll_pending = 0
+        self.scroll_busy = self.closed = False
+        self.scroll_size = None
         try:
             _, (x0, y0, x1, y1) = mw.window_bounds(hwnd)
             width, height = min(p(1070), x1-x0-p(24)), min(p(715), y1-y0-p(54))
             win.geometry(f"{width}x{height}+{x0+(x1-x0-width)//2}+{y0+p(32)}")
             win.minsize(min(width, p(740)), min(height, p(440)))
-            tabs = tk.Frame(win, bg="#e7ecf4", padx=p(10), pady=p(5))
+            header = tk.Frame(win)
+            header.pack(fill="x")
+            self.compact_header = False
+            tabs = tk.Frame(header, bg="#e7ecf4", padx=p(10), pady=p(5))
             tabs.pack(fill="x")
             for i, (title, *_) in enumerate(ARTICLES):
                 link = tk.Button(tabs, text=title, bg="#e7ecf4", fg="#344964", activebackground="#ffffff",
@@ -56,7 +89,14 @@ class WebView:
                                  command=lambda n=i: self.select(n))
                 link.pack(side="left", padx=p(2))
                 self.links.append(link)
-            nav = tk.Frame(win, bg="white", padx=p(12), pady=p(7))
+            for side, label in (("right", "靠右"), ("left", "靠左")):
+                button = tk.Button(tabs, text=label, cursor="hand2", bd=0, padx=p(12), pady=p(4),
+                                   command=lambda value=side: self.set_side(value))
+                button.pack(side="right", padx=p(1))
+                self.side_buttons[side] = button
+            self.side_label = tk.Label(tabs, text="投屏位置", padx=p(9))
+            self.side_label.pack(side="right")
+            nav = tk.Frame(header, bg="white", padx=p(12), pady=p(7))
             nav.pack(fill="x")
             for label, delta in [("‹", -1), ("›", 1)]:
                 tk.Button(nav, text=label, font=("Segoe UI", 13), cursor="hand2", bd=0,
@@ -65,33 +105,55 @@ class WebView:
             self.nav = nav
             self.tabs = tabs
             self.colors = []
-            for shade in (None, "#181a1e", "#edf2f7", "#f5f5f5", "#ffffff"):
+            for shade in (None, "#000000", "#181a1e", "#edf2f7", "#f5f5f5", "#ffffff"):
                 swatch = tk.Button(nav, text="" if shade else "＋", width=2, bg=shade or "#dbe6f6",
                                    relief="solid", bd=1, cursor="hand2",
                                    command=lambda c=shade: self.set_color(c))
                 swatch.pack(side="right", padx=p(3))
+                swatch.shade = shade
                 self.colors.append(swatch)
-            tk.Label(nav, text="底色", bg="white").pack(side="right", padx=p(4))
+            for label, fn in (("点选", self.pick_color), ("一键取色", self.auto_color)):
+                tk.Button(nav, text=label, command=fn, cursor="hand2", bd=0,
+                          padx=p(6), pady=p(3)).pack(side="right")
             self.address = tk.Label(nav, anchor="w", bg="#f0f4f9", fg="#41516a", padx=p(14), pady=p(4),
                                     font=("Microsoft YaHei UI", 9))
             self.address.pack(side="left", fill="x", expand=True, padx=p(8))
             ttk.Separator(win).pack(fill="x")
             self.build_toolbar()
-            self.page = view = HtmlFrame(win, messages_enabled=False, javascript_enabled=False,
+            self.page = view = HtmlFrame(win, messages_enabled=False, javascript_enabled=False, selection_enabled=False,
                 threading_enabled=False, images_enabled=False, objects_enabled=False, forms_enabled=False,
                 vertical_scrollbar="auto", horizontal_scrollbar=False, on_link_click=lambda _: None)
             view.pack(fill="both", expand=True)
             view.load_html(self.layout())
-            self.slot = tk.Frame(view.html, bg="white", bd=0, highlightthickness=0)
+            self.pane = tk.Frame(view.html, bd=0, highlightthickness=0)
+            self.slot = tk.Frame(self.pane, bg="white", bd=0, highlightthickness=0)
+            self.divider = tk.Frame(self.pane, cursor="sb_h_double_arrow")
+            self.line = tk.Frame(self.divider, cursor="sb_h_double_arrow")
+            self.line.place(relx=.5, rely=.5, anchor="center", width=p(3), height=p(58))
+            for widget in (self.divider, self.line):
+                widget.bind("<ButtonPress-1>", self.begin_split)
+                widget.bind("<B1-Motion>", self.move_split)
+                widget.bind("<ButtonRelease-1>", self.end_split)
+                widget.bind("<Double-Button-1>", self.reset_split)
+            for widget in (view.html, self.pane):
+                widget.bind("<MouseWheel>", self.margin_input)
+                widget.bind("<ButtonPress-2>", self.margin_input)
+                widget.bind("<ButtonPress-3>", self.margin_input)
+            win.bind("<MouseWheel>", self.margin_input, add=True)
             self.resize(width, height)
-            view.document.getElementById("preview").widget = self.slot
+            view.document.getElementById("preview").widget = self.pane
             color = app.config_data.get("web_background")
             self.set_color(color if isinstance(color, str) and re.fullmatch("#[0-9a-fA-F]{6}", color) else "#ffffff",
                            remember=False)
             self.select(0)
-            win.deiconify()
+            if app.config_data.get("web_side") == "left":
+                self.set_side("left", remember=False)
+            win.state("zoomed")
             # Tkhtml maps replacement widgets on its first window layout event.
             win.update()
+            view.html.bind("<Configure>", self.on_resize, add=True)
+            self.resize(win.winfo_width(), win.winfo_height())
+            win.update_idletasks()
             if self.slot.winfo_width() < 20 or not self.slot.winfo_ismapped():
                 raise RuntimeError("网页预览区域尚未就绪")
             self.video.mount(self.slot)
@@ -102,6 +164,192 @@ class WebView:
         except Exception:
             self.destroy()
             raise
+
+    def screen_rect(self):
+        return (self.slot.winfo_rootx(), self.slot.winfo_rooty(),
+                self.slot.winfo_width(), self.slot.winfo_height())
+
+    def apply_sample(self, points):
+        color = dominant_color(self.video.pixels(points))
+        if color:
+            self.set_color(color)
+            self.address.configure(text=f"已取色   {color.upper()}")
+        else:
+            self.address.configure(text="请让投屏画面保持可见后重试")
+
+    def auto_color(self):
+        x, y, w, h = self.screen_rect()
+        self.apply_sample([(x + round(w*i), y + round(h*j))
+                           for i in (.04, .96) for j in (.12, .25, .38, .5, .62, .75, .88)])
+
+    def cancel_pick(self, event=None):
+        if self.picker:
+            self.picker.destroy()
+            self.picker = None
+            self.address.configure(text="本地文档    /    设计指南    /    " + ARTICLES[self.index][0])
+
+    def pick_color(self):
+        if self.picker:
+            self.cancel_pick()
+            return
+        x, y, w, h = self.screen_rect()
+        # A temporary input surface absorbs both halves of the click.
+        overlay = self.picker = tk.Toplevel(self.window, cursor="crosshair", bg="black")
+        overlay.withdraw()
+        overlay.overrideredirect(True)
+        overlay.transient(self.window)
+        overlay.attributes("-alpha", .01)
+        overlay.geometry(f"{w}x{h}+{x}+{y}")
+        self.address.configure(text="点击画面取色，Esc 取消")
+
+        def sample(event):
+            self.cancel_pick()
+            point = event.x_root, event.y_root
+            if 0 <= event.x < w and 0 <= event.y < h:
+                self.window.after(45, lambda: self.apply_sample([point]))
+
+        overlay.bind("<ButtonRelease-1>", sample)
+        overlay.bind("<Button-3>", self.cancel_pick)
+        overlay.bind("<Escape>", self.cancel_pick)
+        overlay.bind("<FocusOut>", self.cancel_pick)
+        overlay.deiconify()
+        overlay.lift()
+        overlay.focus_force()
+
+    def begin_split(self, event):
+        self.drag_start = event.x_root, self.pane.winfo_width()
+        self.line.configure(bg="#3778ed")
+        return "break"
+
+    def move_split(self, event):
+        if self.drag_start:
+            start, initial = self.drag_start
+            delta = (event.x_root-start) * (1 if self.side == "left" else -1)
+            self.split = min(.72, max(.18, (initial+delta)/max(1, self.page.html.winfo_width())))
+            self.resize(self.window.winfo_width(), self.window.winfo_height())
+        return "break"
+
+    def end_split(self, event):
+        if self.drag_start:
+            self.drag_start = None
+            self.line.configure(bg="#929eaf")
+            self.app.config_data["web_split"] = self.split
+            self.app.save_config()
+        return "break"
+
+    def reset_split(self, event):
+        self.drag_start = self.split = None
+        self.app.config_data.pop("web_split", None)
+        self.app.save_config()
+        self.resize(self.window.winfo_width(), self.window.winfo_height())
+        return "break"
+
+    def touch_area(self, event):
+        html = self.page.html
+        left, top = html.winfo_rootx(), html.winfo_rooty()
+        right, bottom = left + html.winfo_width(), top + html.winfo_height()
+        x, y, w, h = self.screen_rect()
+        if not (left <= event.x_root < right and top <= event.y_root < bottom):
+            return None
+        if not self.slot.winfo_ismapped() or y+h <= top or y >= bottom:
+            return None
+        if event.x_root < x:
+            right = x
+        elif event.x_root >= x+w:
+            left = x+w
+        else:
+            return None
+        return (left, top, right, bottom)
+
+    def margin_input(self, event):
+        area = self.touch_area(event)
+        if area:
+            point = mapped_point(area, self.screen_rect(), event.x_root, event.y_root)
+            if event.num in (2, 3):
+                action = "middle" if event.num == 2 else "back"
+                if self.video.pointer(action, *point):
+                    self.video.pointer(action + "_up", *point)
+            elif event.delta:
+                self.scroll_phone(event.delta)
+        return "break"
+
+    def scroll_phone(self, delta):
+        # A wheel posted to an unfocused SDL child may never reach the phone.
+        proc = self.video.process
+        serial = next((s for s, p in self.app.processes.items() if p is proc), None)
+        if not serial:
+            return
+        with self.scroll_lock:
+            if delta * self.scroll_pending < 0:
+                self.scroll_pending = 0
+            self.scroll_pending = max(-480, min(480, self.scroll_pending + delta))
+            if self.scroll_busy:
+                return
+            self.scroll_busy = True
+        threading.Thread(target=self.send_scroll, args=(serial, proc), daemon=True).start()
+
+    def send_scroll(self, serial, proc):
+        try:
+            while not self.closed and proc.poll() is None and self.app.processes.get(serial) is proc:
+                with self.scroll_lock:
+                    delta, self.scroll_pending = self.scroll_pending, 0
+                    if not delta:
+                        self.scroll_busy = False
+                        return
+                if not self.scroll_size:
+                    result = self.app.scroll_command(serial, "wm", "size")
+                    sizes = re.findall(r"(\d+)x(\d+)", result)
+                    if not sizes:
+                        raise ValueError("无法读取屏幕尺寸")
+                    self.scroll_size = tuple(map(int, sizes[-1]))
+                w, h = sorted(self.scroll_size, reverse=self.video.ratio > 1)
+                cx, cy = w//2, h//2
+                crop = vars(proc).get("active_crop")
+                if crop:
+                    cw, ch, x, y = map(int, crop.split(":"))
+                    raw = self.app.scroll_command(serial, "dumpsys input | grep -m1 SurfaceOrientation")
+                    rotation = re.search(r"SurfaceOrientation:\s*([0-3])", raw)
+                    turn = int(rotation[1]) if rotation else 0
+                    sx, sy = x+cw//2, y+ch//2
+                    a, b = self.scroll_size
+                    cx, cy = [(sx, sy), (sy, a-sx), (a-sx, b-sy), (b-sy, sx)][turn]
+                    h = cw if turn % 2 else ch
+                distance = round(h * min(.28, .09 * max(1, abs(delta)/120)))
+                offset = distance if delta > 0 else -distance
+                if self.closed or proc.poll() is not None or self.app.processes.get(serial) is not proc:
+                    break
+                self.app.scroll_command(serial, "input", "swipe", cx, cy-offset, cx, cy+offset, 165)
+        except (ValueError, RuntimeError) as exc:
+            self.app.log(f"网页滚轮滑动失败 {exc}")
+        with self.scroll_lock:
+            self.scroll_busy = False
+            self.scroll_pending = 0
+
+    def set_side(self, side, remember=True):
+        if side == self.side or side not in self.side_buttons:
+            return
+        # Move the article only. The live SDL window keeps its original parent.
+        doc = self.page.document
+        article = doc.getElementById("article")
+        row = article.parentElement
+        if side == "left":
+            row.appendChild(article)
+        else:
+            row.insertBefore(article, doc.getElementById("sample"))
+        self.bar.pack_configure(side=side)
+        self.side = side
+        self.resize(self.window.winfo_width(), self.window.winfo_height())
+        self.style_side()
+        if remember:
+            self.app.config_data["web_side"] = side
+            self.app.save_config()
+
+    def style_side(self):
+        for side, button in self.side_buttons.items():
+            active = side == self.side
+            button.configure(bg="#2459de" if active else self.background,
+                             fg="white" if active else self.side_label.cget("fg"),
+                             activebackground="#1744ba", activeforeground="white")
 
     def set_color(self, color, remember=True):
         if not color:
@@ -115,10 +363,15 @@ class WebView:
         self.page.add_css(f"body, table, #sample, #article {{background-color:{color}; color:{ink}}} "
                           f"p {{color:{muted}}} .tag {{color:{accent}}}")
         self.slot.configure(bg=color)
+        self.pane.configure(bg=color)
+        self.divider.configure(bg=color)
+        self.line.configure(bg="#828b98" if dark else "#a0acbc")
         self.window.configure(bg=color)
         self.bar.configure(bg=color)
         self.tab_color = "#" + "".join(f"{round(.87*v + .13*(255 if dark else 0)):02x}" for v in (r, g, b))
         self.tabs.configure(bg=self.tab_color)
+        self.side_label.configure(bg=self.tab_color, fg=ink)
+        self.style_side()
         self.nav.configure(bg=color)
         for item in self.nav.winfo_children():
             if item not in self.colors:
@@ -134,7 +387,10 @@ class WebView:
             btn.configure(style="WebBar.TButton", image=icon(self.app, btn.symbol, self.app.px(18), muted, color))
         self.sync_record_button()
         for btn in self.colors:
-            btn.configure(relief="sunken" if btn.cget("bg") == color else "solid")
+            if btn.shade:
+                selected = btn.shade == color.lower()
+                btn.configure(text="✓" if selected else "", fg=ink,
+                              relief="sunken" if selected else "solid")
         if remember:
             self.app.config_data["web_background"] = color
             self.app.save_config()
@@ -147,7 +403,7 @@ class WebView:
           table {{ width:100%; border-collapse:collapse; }}
           td {{ vertical-align:top; padding:0; }}
           #article {{ padding:{p(26)}px {p(32)}px; }}
-          #sample {{ width:1px; padding:{p(20)}px 0 0; background:white; text-align:right; }}
+          #sample {{ width:1px; padding:0; background:white; text-align:right; }}
           .tag {{color:#2464cd; font-size:{p(13)}px; font-weight:bold;}}
           h1 {{font-size:{p(26)}px; margin:{p(12)}px 0; }}
           h2 {{font-size:{p(17)}px; margin:{p(23)}px 0 {p(6)}px; }}
@@ -160,6 +416,8 @@ class WebView:
         self.bar = bar = tk.Frame(self.window, bg="white", padx=p(7), pady=p(12))
         bar.pack(side="right", fill="y")
         for i, (symbol, caption, _) in enumerate(app.sidebar.actions):
+            if symbol == "full":
+                continue
             if symbol == "panel":
                 caption = "息屏 / 亮屏"
             if symbol == "power":
@@ -172,9 +430,13 @@ class WebView:
                 btn = self.toolbar_buttons[-1]
                 btn.bind("<ButtonPress-1>", self.power_down)
                 btn.bind("<ButtonRelease-1>", lambda e, n=i: self.power_up(e, n))
+            if symbol == "mini":
+                self.toolbar_buttons[-1].bind("<Button-3>", lambda _: app.mini_settings())
             if symbol == "camera":
-                self.toolbar_buttons[-1].bind("<Button-3>", lambda _, n=i: self.invoke(n, edit=True))
+                self.toolbar_buttons[-1].bind("<Button-3>", lambda _, n=i: self.invoke(n))
         self.add_button(bar, "phone", "完整画面 / 隐藏上下边缘", self.toggle_fit)
+        if vars(self.video.process).get("active_crop"):
+            self.add_button(bar, "full", "恢复完整界面", lambda: app.restore_full_view(self.video.process))
         self.sync_record_button()
 
     def power_down(self, event):
@@ -202,7 +464,7 @@ class WebView:
         button.symbol = symbol
         self.toolbar_buttons.append(button)
 
-    def invoke(self, i, edit=False, long=False):
+    def invoke(self, i, long=False):
         app = self.app
         process = self.video.process
         device = next((d for d in app.devices if app.processes.get(d.serial) is process), None)
@@ -212,8 +474,6 @@ class WebView:
                 app.update_selection()
             if long:
                 app.power_key(long=True, expected=process)
-            elif edit:
-                app.capture_screenshot(edit=True)
             else:
                 app.sidebar.actions[i][2]()
 
@@ -237,17 +497,178 @@ class WebView:
         self.page.yview_moveto(0)
 
     def resize(self, width, height):
+        # Restoring the saved side can run while the withdrawn window is 1x1.
+        # Keep the initial geometry until Tk reports the actual client size.
+        if width <= 1 or height <= 1:
+            return
         p = self.app.px
         ratio = self.video.ratio
-        maxwidth = width * (.53 if ratio > 1 else .39)
+        # The address is packed last and can shrink while all controls stay visible.
+        controls_width = self.tabs.winfo_reqwidth() + self.nav.winfo_reqwidth() - self.address.winfo_reqwidth()
+        compact = self.window.state() == "zoomed" and width >= controls_width
+        if compact != self.compact_header:
+            self.compact_header = compact
+            self.tabs.pack_configure(side="left" if compact else "top", fill="y" if compact else "x")
+            self.nav.configure(pady=p(2 if compact else 7))
+            self.nav.pack_configure(side="left" if compact else "top", expand=compact,
+                                    fill="both" if compact else "x")
+        available = self.page.html.winfo_width()
+        if available <= 1:
+            available = width - p(54)
+        handle = p(12)
+        viewport = self.page.html.winfo_height()
+        pane_height = max(1, viewport - p(4)) if viewport > 1 else max(p(135), height-p(144))
         visible = .94 if self.trim and ratio < .8 else 1
-        h = max(p(135), min((height-p(144))/visible, maxwidth / ratio))
-        self.slot.configure(width=round(h*ratio), height=round(h*visible))
+        # Fit portrait video to the available height unless the user moved the divider.
+        fit_width = pane_height * ratio / visible + handle + p(64)
+        fraction = self.split or (.53 if ratio > 1 else max(.34, min(.72, fit_width/max(1, available))))
+        pane_width = max(handle+p(60), min(round(available*fraction), available-p(200)))
+        # Leave usable touch strips even when the phone fills its column.
+        maxwidth = pane_width - handle - min(p(64), round(pane_width * .30))
+        h = max(1, min(pane_height/visible, maxwidth / ratio))
+        self.pane.configure(width=pane_width, height=pane_height)
+        left = self.side == "left"
+        self.divider.place(relx=1 if left else 0, anchor="ne" if left else "nw",
+                           y=0, width=handle, relheight=1)
+        self.slot.place(relx=.5, rely=.5, anchor="center", x=(-1 if left else 1)*handle//2,
+                        width=round(h*ratio), height=round(h*visible))
 
     def on_resize(self, event):
-        if event.widget is self.window and event.width > 1:
-            self.resize(event.width, event.height)
+        if event.widget in (self.window, self.page.html) and event.width > 1:
+            self.resize(self.window.winfo_width(), self.window.winfo_height())
 
     def destroy(self):
+        self.closed = True
+        self.cancel_pick()
+        self.video.detach()
+        self.window.destroy()
+
+
+def mini_bounds(work, ratio, options, enlarged=False):
+    left, top, right, bottom = work
+    gap = 10
+    width = min(options["width"] * (1.55 if enlarged else 1), right-left-2*gap,
+                (bottom-top-2*gap-8)*ratio)
+    w = max(1, int(width))
+    h = max(1, round(w/ratio)) + 8
+    anchor = options["corner"]
+    x = options.get("x", right-w-gap)
+    y = options.get("y", bottom-h-gap)
+    if anchor != "自由":
+        x = left+gap if "左" in anchor else right-w-gap
+        y = top+gap if "上" in anchor else bottom-h-gap
+    return max(left, min(x, right-w)), max(top, min(y, bottom-h)), w, h
+
+
+def mini_options(app, serial):
+    defaults = dict(width=280, corner="右下", opacity=100, pin=True, hover=False, passthrough=False)
+    saved = app.config_data.get("mini_windows", {}).get(serial, {})
+    for key, value in saved.items():
+        if key in ("x", "y", "width", "opacity") and type(value) is int:
+            defaults[key] = value
+        if key in ("pin", "hover") and isinstance(value, bool):
+            defaults[key] = value
+        if key == "corner" and value in CORNERS:
+            defaults[key] = value
+    return defaults
+
+
+CORNERS = ("自由", "左上", "右上", "左下", "右下")
+
+
+class MiniView:
+    def __init__(self, app, process, hwnd, close):
+        self.app = app
+        self.serial = next(s for s, proc in app.processes.items() if proc is process)
+        self.video = mw.EmbeddedVideo(process, hwnd)
+        self.video.trim = False
+        self.options = mini_options(app, self.serial)
+        self.work = mw.window_bounds(hwnd)[1]
+        self.drag = self.timer = None
+        self.large = False
+        win = self.window = tk.Toplevel(app, bg="#213554")
+        win.withdraw()
+        try:
+            win.overrideredirect(True)
+            win.title("MirrorDesk · 迷你悬浮窗")
+            win.protocol("WM_DELETE_WINDOW", close)
+            self.slot = tk.Frame(win, bg="black")
+            self.slot.pack(fill="both", expand=True, pady=(8, 0))
+            handle = tk.Frame(win, bg="#9cb6d9", cursor="fleur")
+            handle.place(relx=.5, y=4, width=38, height=3, anchor="center")
+            win.configure(cursor="fleur")
+            win.bind("<Button-1>", self.press)
+            win.bind("<B1-Motion>", self.move)
+            win.bind("<ButtonRelease-1>", self.release)
+            win.bind("<Button-3>", lambda _: app.mini_settings())
+            win.bind("<Double-Button-1>", lambda _: app.restore_full_view(process)
+                     if vars(process).get("active_crop") else close())
+            self.layout()
+            win.deiconify()
+            win.update_idletasks()
+            self.video.mount(self.slot)
+            self.slot.bind("<Configure>", lambda _: self.video.fit(self.slot))
+            self.apply(self.options)
+            win.focus_force()
+            self.tick()
+        except Exception:
+            self.destroy()
+            raise
+
+    def layout(self):
+        x, y, w, h = mini_bounds(self.work, self.video.ratio, self.options, self.large)
+        self.window.geometry(f"{w}x{h}+{x}+{y}")
+
+    def apply(self, options):
+        self.options = options.copy()
+        self.large = False
+        self.layout()
+        win = self.window
+        win.attributes("-topmost", options["pin"])
+        win.attributes("-alpha", min(.999, options["opacity"]/100) if options["passthrough"] else options["opacity"]/100)
+        win.update_idletasks()
+        hwnd = mw.user.GetAncestor(win.winfo_id(), 2)
+        style = mw.user.GetWindowLongW(hwnd, -20)
+        # WS_EX_LAYERED + WS_EX_TRANSPARENT routes pointer input below the host.
+        mw.user.SetWindowLongW(hwnd, -20, (style | 0x80020) if options["passthrough"] else style & ~0x20)
+
+    def press(self, event):
+        self.drag = (event.x_root-self.window.winfo_rootx(), event.y_root-self.window.winfo_rooty())
+
+    def move(self, event):
+        if self.drag:
+            self.options.update(corner="自由", x=event.x_root-self.drag[0], y=event.y_root-self.drag[1])
+            self.layout()
+
+    def release(self, event):
+        if not self.drag:
+            return
+        self.drag = None
+        left, top, right, bottom = self.work
+        x, y, w, h = mini_bounds(self.work, self.video.ratio, self.options, self.large)
+        if min(x-left, right-x-w) <= 24 and min(y-top, bottom-y-h) <= 24:
+            self.options["corner"] = ("左" if x-left <= 24 else "右") + ("上" if y-top <= 24 else "下")
+        self.options.update(x=x, y=y)
+        self.layout()
+        self.save()
+
+    def save(self):
+        self.app.config_data.setdefault("mini_windows", {})[self.serial] = {
+            k:v for k,v in self.options.items() if k != "passthrough"}
+        self.app.save_config()
+
+    def tick(self):
+        w = self.window
+        if self.options["hover"] and not self.drag and w.winfo_ismapped():
+            x, y = w.winfo_pointerxy()
+            inside = (0 <= x-w.winfo_rootx() < w.winfo_width() and 0 <= y-w.winfo_rooty() < w.winfo_height())
+            if inside != self.large:
+                self.large = inside
+                self.layout()
+        self.timer = w.after(100, self.tick)
+
+    def destroy(self):
+        if self.timer:
+            self.window.after_cancel(self.timer)
         self.video.detach()
         self.window.destroy()

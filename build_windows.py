@@ -7,7 +7,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-import cv2
+import zipfile
 
 
 ROOT = Path(__file__).resolve().parent
@@ -15,7 +15,26 @@ TOOLS = Path("tools/scrcpy/scrcpy-win64-v4.1")
 NAME = "MirrorDesk"
 
 
+def trim_runtime(package):
+    # Video decoding uses scrcpy's libavcodec. OpenCV only handles still frames
+    # and QR codes, so its separate VideoCapture/VideoWriter backend is unused.
+    root = package / "_internal"
+    for dll in (root / "cv2").glob("opencv_videoio_ffmpeg*.dll"):
+        dll.unlink()
+    for cache in root.rglob("*.pyc"):
+        if "__pycache__" in cache.parts and cache.parent.parent.joinpath(cache.name.split(".")[0]+".py").is_file():
+            cache.unlink()
+
+
+def archive_package(package, output):
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+        for path in sorted(package.rglob("*")):
+            if path.is_file():
+                archive.write(path, path.relative_to(package.parent))
+
+
 def build():
+    import cv2
     if sys.platform != "win32" or platform.machine() != "AMD64" or sys.maxsize < 2**32:
         raise SystemExit("Build with 64-bit Python on Windows x64.")
     for name in ("adb.exe", "scrcpy.exe", "scrcpy-direct.exe", "scrcpy-server", "scrcpy-server-ime"):
@@ -51,9 +70,11 @@ def build():
                 shutil.copyfile(license_file, package / "_internal" / "LICENSE_PYTHON.txt")
                 break
         shutil.copyfile(ROOT / "portable.txt", package / "使用说明.txt")
-        archive = shutil.make_archive(str(stage / "MirrorDesk-win64"), "zip", package.parent, NAME)
-        target = output / "MirrorDesk-win64.zip"
-        Path(archive).replace(target)
+        trim_runtime(package)
+        archive = stage / "MirrorDesk-win64.zip"
+        archive_package(package, archive)
+        target = output / archive.name
+        archive.replace(target)
         print(target)
 
 
