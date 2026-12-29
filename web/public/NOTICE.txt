@@ -1,0 +1,10 @@
+MirrorDesk Web
+Based on PandaScrcpy by PandaTestGrid and contributors
+https://github.com/PandaTestGrid/PandaScrcpy/tree/bd0c4b718f4b1d44e585889388164c2ac1aff356
+Distributed under the Apache License 2.0 supplied with that source tree.
+Modifications by MirrorDesk: local-only UI, gesture recorder, image studio,
+telemetry, display cropping, device lifecycle, input, settings and build.
+No PANDAPERF proprietary code included.
+scrcpy-server v3.3.3, Genymobile and contributors, Apache License 2.0
+https://github.com/Genymobile/scrcpy/releases/tag/v3.3.3
+See LICENSE.txt and third-party.txt for license texts.

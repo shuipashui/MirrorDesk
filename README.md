@@ -8,6 +8,8 @@
 
 [版本记录](https://github.com/shuipashui/MirrorDesk/releases) · [下载源码 ZIP](https://github.com/shuipashui/MirrorDesk/archive/refs/heads/main.zip) · [使用说明](portable.txt) · [反馈问题](https://github.com/shuipashui/MirrorDesk/issues) · [English](README.en.md)
 
+**[打开网页版](https://shuipashui.github.io/MirrorDesk/)** · Chrome / Edge 通过 USB 投屏，支持局部显示、截图对比和手势回放。[网页版使用说明](web/README.md)
+
 ## 启动
 
 适用于 Windows 10 / 11 x64。已包含 ADB 和 scrcpy。
